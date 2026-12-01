@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm AS base
+FROM python:3.15-slim-bookworm AS base
 ARG VCS_REF="unknown"
 ARG VERSION="dev"
 LABEL org.opencontainers.image.source="https://github.com/kCn3333/subtitle-agent" \
