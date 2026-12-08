@@ -57,9 +57,44 @@ function aiControls(){
   document.querySelector('#ai-result-status').hidden=aiDownload.hidden;
   aiButtonLabel.textContent=aiQueued?'Oczekuje w kolejce…':aiRunning||aiPostPending?'AI pracuje…':aiChecking?'Sprawdzanie stanu…':aiPaused?'Wznów zadanie':'Przekaż do AI';
 }
+function renderFilmRetries(state,jobId){
+  const panel=document.querySelector('#ai-film-retries');
+  const rows=state.batch?state.items||[]:[{job_id:jobId,name:state.title,limit_error:state.error}];
+  const failed=rows.filter(row=>row.limit_error?.code==='OUTPUT_TOKEN_LIMIT');
+  panel.hidden=!['failed','paused'].includes(state.status)||!failed.length;
+  if(panel.hidden||panel.dataset.operation===state.operation_id)return;
+  panel.dataset.operation=state.operation_id;
+  panel.replaceChildren();
+  for(const row of failed){
+    const button=document.createElement('button');
+    button.type='button';
+    button.textContent=`${row.name} · Odpowiedź osiągnęła limit tokenów · Ponów tylko ten film…`;
+    button.addEventListener('click',async()=>{
+      const previous=row.limit_error.max_output_tokens;
+      const value=window.prompt(`Nowy limit tokenów odpowiedzi dla filmu „${row.name}” (poprzedni: ${previous??'domyślny API'}). Potwierdzenie wyśle płatne żądanie.`);
+      if(value===null)return;
+      const limit=Number(value);
+      if(!Number.isSafeInteger(limit)||limit<=(previous||0)||limit>2000000){
+        window.alert('Podaj wyższy całkowity limit, maksymalnie 2000000.');
+        return;
+      }
+      button.disabled=true;
+      try{
+        const response=await fetch(`/api/tasks/${jobId}/retry-film`,{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({operation_id:state.operation_id,film_id:row.job_id,max_output_tokens:limit})});
+        const body=await response.json();
+        if(!response.ok)throw new Error(body.detail?.message||'Nie udało się ponowić filmu.');
+        applyAiState(body,jobId);
+      }catch(error){window.alert(error.message)}
+      finally{button.disabled=false}
+    });
+    panel.append(button);
+  }
+}
 function applyAiState(state,jobId,restoreInputs=false){
   if(jobId!==activeJobId||jobId!==aiJobId)return;
   aiChecking=false;
+  renderFilmRetries(state,jobId);
   aiPaused=state.status==='paused';
   aiRetryOperation=state.status==='running'&&state.retry_at?state.operation_id:null;
   document.querySelector('#ai-cancel-wait').hidden=!aiRetryOperation;
@@ -144,6 +179,7 @@ function renderAiSync(job){
   const report=job.report||{};
   aiMessage.className='';
   aiCoverageReport=report;
+  document.querySelector('#ai-film-retries').hidden=true;
   document.querySelector('#ai-limit-warning').hidden=true;
   document.querySelector('#ai-cancel-wait').hidden=true;
   document.querySelector('#ai-batch-progress').hidden=true;

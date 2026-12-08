@@ -5,9 +5,9 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
-from app.services.ai_sync import (ModelConfiguration, ModelLimitError, ProviderRefusal, SubtitleInputError, ApiSettings, AiSyncError, AiSyncNeedsReview, SYNC_INSTRUCTION, chat_request,
+from app.services.ai_sync import (ModelConfiguration, ModelLimitError, OutputLimitReached, ProviderRefusal, SubtitleInputError, ApiSettings, AiSyncError, AiSyncNeedsReview, SYNC_INSTRUCTION, chat_request,
                                   read_cues, segments, validate_result, TRANSLATION_INSTRUCTION, validate_translation)
 from app.services.alignment import sha256, write_preview
 from app.services.ai_console import capture, emit
@@ -220,6 +220,45 @@ async def translate(job_id: str, payload: SyncRequest | DirectoryRequest, reques
     return await process(job_id, payload, request, "PREPARE_TRANSLATION")
 
 
+class FilmRetry(BaseModel):
+    operation_id: str
+    film_id: str
+    max_output_tokens: int = Field(strict=True, ge=1, le=2000000)
+
+
+@router.post('/api/tasks/{job_id}/retry-film', status_code=202)
+async def retry_film(job_id: str, payload: FilmRetry, request: Request):
+    previous = request.app.state.ai_operations.get(job_id)
+    if not previous or previous['operation_id'] != payload.operation_id or previous['status'] not in {'failed', 'paused'}:
+        raise error('Stan zadania uległ zmianie. Odśwież jego status.', 409)
+    retry_error = previous.get('error') or {}
+    if previous.get('batch'):
+        row = next((row for row in previous['items'] if row['job_id'] == payload.film_id), {})
+        retry_error = row.get('limit_error') or {}
+    elif payload.film_id != job_id:
+        raise error('Film nie należy do tej operacji')
+    if retry_error.get('code') != 'OUTPUT_TOKEN_LIMIT':
+        raise error('Film nie oczekuje na ponowienie z wyższym limitem')
+    if payload.max_output_tokens <= (retry_error.get('max_output_tokens') or 0):
+        raise error('Podaj limit większy od użytego w poprzednim żądaniu')
+    settings = request.app.state.ai_settings.get().model_copy(update={'max_output_tokens': payload.max_output_tokens})
+    await validate_output_limit(request, settings)
+    if request.app.state.ai_operations.get(job_id) is not previous:
+        raise error('Stan zadania uległ zmianie. Odśwież jego status.', 409)
+    original = previous['request']
+    pipeline = original['pipeline']
+    if previous.get('batch'):
+        selection = DirectoryRequest(items=original['items'])
+        return await process_directory(request, job_id, selection, pipeline, settings=settings,
+                                       retry_film_id=payload.film_id, previous=previous)
+    single = SyncRequest.model_validate({key: original[key] for key in SyncRequest.model_fields})
+    directory, *_ = validate_inputs(job_id, single, request, pipeline)
+    expected = sha256(directory / 'manifest.json')
+    state = {key: previous[key] for key in ('job_id', 'mode', 'title', 'polish_file')}
+    state['request'] = {**original, 'retry_of': payload.operation_id}
+    return request.app.state.ai_queue.submit(state, lambda: execute(job_id, single, request, pipeline, settings, expected))
+
+
 @router.get("/api/tasks/{job_id}/ai-status")
 async def operation_status(job_id: str, request: Request):
     if not request.app.state.jobs.get(job_id):
@@ -396,6 +435,10 @@ async def execute(job_id, payload, request, pipeline, settings, expected_manifes
                         request.app.state.jobs.archive.capture(request.app.state.jobs.get(job_id))
                 publish_result(directory, staging, stem)
             return summary
+    except OutputLimitReached as exc:
+        failure = error(str(exc), 422, exc.elapsed_seconds, exc.usage)
+        failure.detail.update(code='OUTPUT_TOKEN_LIMIT', max_output_tokens=settings.max_output_tokens)
+        raise failure from exc
     except SubtitleInputError as exc:
         raise error(f"{request.app.state.jobs.get(job_id)['display_title']} · Nie wysłano — błąd napisów · {exc}") from exc
     except ProviderRefusal as exc:

@@ -457,3 +457,21 @@ test('budget wait stays cancellable and paused batch offers resume',async()=>{
   assert.equal(get('#ai-sync-button-label').textContent,'Wznów zadanie');
   assert.equal(get('#ai-sync-button').disabled,false);
 });
+
+test('film retry waits for explicit limit and posts only the selected episode',async()=>{
+  const state={status:'failed',operation_id:'old',batch:true,mode:'sync',error:{message:'Błędy'},
+    items:[{job_id:'e26',name:'E26',status:'failed',limit_error:{code:'OUTPUT_TOKEN_LIMIT',max_output_tokens:100}}]};
+  const {get,context}=await setup(undefined,state,directoryFixture());
+  const button=get('#ai-film-retries').options[0];
+  assert.match(button.textContent,/E26 · Odpowiedź osiągnęła limit tokenów/);
+  context.window={prompt:()=>null};
+  await button.handlers.click();
+  assert.equal(context.sent.length,0);
+  context.window.prompt=()=>'200';
+  context.fetch=async(url,options)=>{
+    context.sent.push({url,body:JSON.parse(options.body)});
+    return {ok:true,json:async()=>({status:'queued',operation_id:'new',mode:'sync'})};
+  };
+  await button.handlers.click();
+  assert.deepEqual(context.sent,[{url:'/api/tasks/job/retry-film',body:{operation_id:'old',film_id:'e26',max_output_tokens:200}}]);
+});
