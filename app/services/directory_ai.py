@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -58,7 +59,7 @@ def describe_inputs(request, job_id):
         data = (child or {}).get('report') or {}
         selected = data.get('selectedReference') or data.get('selectedEnglish') or {}
         candidates = [{'archiveName': entry['archiveName'], 'originalName': entry.get('originalName') or entry['archiveName']}
-                      for entry in data.get('polishCandidates', []) if entry['archiveName'].lower().endswith('.srt') and entry.get('eligibleByDefault', True)]
+                      for entry in data.get('polishCandidates', []) if entry['archiveName'].lower().endswith(('.srt', '.ass')) and entry.get('eligibleByDefault', True)]
         reference = (f"external:{selected.get('name')}" if selected.get('sourceType') == 'external'
                      else f"embedded:{selected.get('streamIndex')}")
         available = (item['state'] == 'ready' and child and child['status'] == 'WORKPACK_READY'
@@ -72,7 +73,10 @@ def describe_inputs(request, job_id):
                      'synchronizationHypotheses': [
                          {key: row.get(key) for key in ('candidate', 'englishSegments', 'polishSegments')}
                          for row in data.get('synchronizationHypotheses', [])]})
-    return {'mode': report['mode'], 'items': rows}
+    limit = request.app.state.ai_settings.get().max_output_tokens
+    return {'mode': report['mode'], 'items': rows,
+            'limit_warning': (f'Wysoki limit odpowiedzi: {limit} tokenów na każde żądanie. Sprawdź ustawienia AI przed uruchomieniem katalogu.'
+                              if limit and limit > 131072 else None)}
 
 
 def validate_directory(request, job_id, payload, pipeline):
@@ -108,19 +112,21 @@ async def process_directory(request, job_id, payload, pipeline):
     # Preserve episode order even if the client sends selections in a different order.
     order = {row['job_id']: index for index, row in enumerate(described['items'])}
     submitted.items.sort(key=lambda entry: order[entry.job_id])
-    names = {row['job_id']: row['name'] for row in described['items']}
+    selections = {item.job_id: item for item in submitted.items}
     state = {'job_id': job_id, 'request': intent, 'batch': True,
              'mode': 'translation' if pipeline == 'PREPARE_TRANSLATION' else 'sync',
              'title': request.app.state.jobs.get(job_id)['display_title'],
-             'items': [{'job_id': item.job_id, 'name': names[item.job_id], 'status': 'pending',
-                        'polish_file': item.polish_file, 'reference_source_id': item.reference_source_id} for item in submitted.items]}
+             'items': [{'job_id': row['job_id'], 'name': row['name'],
+                        'status': 'pending' if row['available'] else 'skipped', 'error': row['reason'],
+                        'polish_file': selections[row['job_id']].polish_file if row['available'] else None,
+                        'reference_source_id': row['reference_source_id']} for row in described['items']]}
     return queue.submit(state, lambda: execute_directory(request, job_id, submitted, pipeline, settings, digest, fingerprints))
 
 
 def sum_usage(metrics):
     result = {}
     if not metrics:
-        return {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}
+        return {}
     for key in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
         if all(type(metric.get(key)) is int for metric in metrics):
             result[key] = sum(metric[key] for metric in metrics)
@@ -131,9 +137,38 @@ def sum_usage(metrics):
     return result
 
 
+async def run_with_budget_wait(request, state, row, run_episode):
+    queue = request.app.state.ai_queue
+    elapsed = 0
+    for attempt in range(3):
+        try:
+            return await run_episode(), None, elapsed
+        except HTTPException as exc:
+            detail = exc.detail
+            if not isinstance(detail, dict) or detail.get('provider_status') != 402:
+                raise
+            elapsed += detail.get('elapsed_seconds') or 0
+            row['refusal'] = detail
+            if detail.get('reason') != 'in_flight_budget_exhausted' or attempt == 2:
+                return None, detail['message'], elapsed
+            delay = detail['retry_after'] if detail.get('retry_after') is not None else 30 * (2 ** attempt)
+        retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+        phase = f"{row['name']} · HTTP 402 · następna próba za {delay} s ({retry_at:%H:%M:%S} UTC)"
+        state.update(retry_at=retry_at.isoformat(), phase=phase)
+        operation = 'SYNC' if state['mode'] == 'sync' else 'TRANSLATE'
+        request.app.state.ai_console.append(operation, state['job_id'], 'WARNING', phase)
+        queue.save(state)
+        try:
+            if await queue.wait_retry(state['operation_id'], delay):
+                return None, 'Anulowano oczekiwanie na ponowienie', elapsed
+        finally:
+            state.pop('retry_at', None)
+
+
 async def execute_directory(request, job_id, payload, pipeline, settings, digest, fingerprints):
-    from app.api.ai_sync import error, execute, saved_result, SyncRequest
+    from app.api.ai_sync import choose_polish, eligible_polish, error, execute, manifest, saved_result, SyncRequest, validate_output_limit
     manager, queue = request.app.state.jobs, request.app.state.ai_queue
+    await validate_output_limit(request, settings)
     app_settings = manager.settings.model_copy(deep=True)
     directory, _, current = validate_directory(request, job_id, payload, pipeline)
     if sha256(directory / 'manifest.json') != digest or current != fingerprints:
@@ -142,28 +177,48 @@ async def execute_directory(request, job_id, payload, pipeline, settings, digest
     (directory / f'{stem}-batch.json').unlink(missing_ok=True)
     state = request.app.state.ai_operations[job_id]
     metrics, elapsed, outputs = [], 0, []
-    for index, item in enumerate(payload.items):
+    paused = None
+    positions = {row['job_id']: i for i, row in enumerate(state['items'])}
+    for item in payload.items:
+        index = positions[item.job_id]
         if sha256(directory / 'manifest.json') != digest:
             raise error('Workpack katalogu zmienił się podczas pracy AI', 409)
         row = state['items'][index]
         row['status'] = 'running'
         state.update(current_index=index, current_item=row['name'],
-                     phase=f"{index + 1}/{len(payload.items)} · {row['name']} · Przygotowanie danych")
+                     phase=f"{index + 1}/{len(state['items'])} · {row['name']} · Przygotowanie danych")
         queue.save(state)
         child_dir = directory.parent / item.job_id
         try:
             cached = saved_result(child_dir, stem)
-            expected_polish = item.polish_file if pipeline == 'PREPARE_SYNC' else None
-            reuse = bool(cached and cached.get('settings_sha256') == settings_digest(settings)
-                         and (pipeline == 'PREPARE_TRANSLATION' or cached['inputs'][1]['name'] == expected_polish))
+            reuse = bool(cached and cached.get('settings_sha256') == settings_digest(settings))
+            if reuse and pipeline == 'PREPARE_SYNC':
+                expected_polish = item.polish_file
+                if expected_polish is None and not cached.get('automatic_selection'):
+                    chosen, _, _ = choose_polish(child_dir, eligible_polish(manifest(child_dir)), None)
+                    expected_polish = chosen['archiveName']
+                reuse = expected_polish is None or cached['inputs'][1]['name'] == expected_polish
             if reuse:
                 summary = cached
             else:
                 single = SyncRequest(reference_source_id=item.reference_source_id, polish_file=item.polish_file)
-                summary = await execute(item.job_id, single, request, pipeline, settings, fingerprints[item.job_id], batch_parent=job_id)
+                async def run_episode():
+                    return await execute(item.job_id, single, request, pipeline, settings,
+                                         fingerprints[item.job_id], batch_parent=job_id)
+
+                summary, refusal, refused_seconds = await run_with_budget_wait(request, state, row, run_episode)
+                elapsed += refused_seconds
+                if row.get('refusal'):
+                    metrics.append({})
+                if refusal:
+                    paused = refusal
+                    row.update(status='pending', error=paused)
+                    break
                 metrics.append(summary.get('usage') or {})
                 elapsed += summary.get('elapsed_seconds') or 0
             row.update(status='completed', reused=reuse, cue_count=summary['cue_count'])
+            if stem == 'ai-sync':
+                row.update(used_polish_file=summary['inputs'][1]['name'], selection_reason=summary.get('selection_reason'))
             outputs.append({'job_id': item.job_id, 'name': row['name'], 'summary': summary})
         except asyncio.CancelledError:
             raise
@@ -181,6 +236,8 @@ async def execute_directory(request, job_id, payload, pipeline, settings, digest
     result = await asyncio.to_thread(build_results, request, job_id, stem, outputs, state['items'], digest, app_settings)
     result.update(model=settings.model, elapsed_seconds=elapsed, usage=sum_usage(metrics),
                   reused_count=sum(row.get('reused', False) for row in state['items']))
+    if paused:
+        result['pause_reason'] = paused
     result['total_cost'] = result['usage'].get('cost')
     temporary = directory / f'.{stem}-batch.json.tmp'
     write_json(temporary, result)
@@ -199,6 +256,9 @@ def build_results(request, job_id, stem, outputs, rows, digest, app_settings):
     by_id = {output['job_id']: output for output in outputs}
     for index, row in enumerate(rows, 1):
         item = {'source': row['name'], 'status': row['status'], 'error': row.get('error')}
+        item['polish_file'] = row.get('used_polish_file')
+        if row.get('selection_reason'):
+            item['selection_reason'] = row['selection_reason']
         items.append(item)
         if row['status'] != 'completed':
             continue
@@ -218,7 +278,7 @@ def build_results(request, job_id, stem, outputs, rows, digest, app_settings):
         files.add(name)
     failed = sum(row['status'] == 'failed' for row in rows)
     write_json(target / 'manifest.json', {'schema_version': 'subtitle-ai-results-v1', 'kind': 'DIRECTORY_AI',
-               'sourceManifestSha256': digest, 'complete': failed == 0, 'items': items,
+               'sourceManifestSha256': digest, 'complete': all(row['status'] == 'completed' for row in rows), 'items': items,
                'files': sorted(files | {'checksums.sha256'})})
     archive, _, output_digest, _ = build_zip(target, Path(parent['media_path']).name,
                 app_settings.directory_max_archive_bytes, app_settings.directory_max_files, files, require_complete=True)
