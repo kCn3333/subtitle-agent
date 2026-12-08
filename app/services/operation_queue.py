@@ -29,6 +29,7 @@ class AiQueue:
         self.path, self.jobs, self.states = path, jobs, states
         self.queue = asyncio.Queue(maxsize=capacity)
         self.pending = []
+        self.retry_waits = {}
         self.operations = {}
         self.worker = None
         self.closed = False
@@ -88,6 +89,24 @@ class AiQueue:
             raise
         return self.status(state['operation_id'])
 
+    async def wait_retry(self, operation_id, seconds):
+        event = asyncio.Event()
+        self.retry_waits[operation_id] = event
+        try:
+            await asyncio.wait_for(event.wait(), seconds)
+            return True
+        except TimeoutError:
+            return False
+        finally:
+            self.retry_waits.pop(operation_id, None)
+
+    def cancel_wait(self, operation_id):
+        event = self.retry_waits.get(operation_id)
+        if event is None:
+            return False
+        event.set()
+        return True
+
     def forget_job(self, job_id):
         self.states.pop(job_id, None)
         with sqlite3.connect(self.path, timeout=30) as db:
@@ -107,7 +126,9 @@ class AiQueue:
                 self.save(state)
                 result = await run()
                 state.update(status='completed', result=result, http_status=200, phase='Gotowe')
-                if state.get('batch') and result.get('failed_count'):
+                if result.get('pause_reason'):
+                    state.update(status='paused', phase='Wstrzymano zadanie', error={'message': result['pause_reason']})
+                elif state.get('batch') and result.get('failed_count'):
                     state.update(status='failed', http_status=502, phase='AI zakończone z błędami',
                                  error={'message': f"AI: {result['file_count']} gotowych plików, {result['failed_count']} błędnych. Możesz pobrać wynik i ponowić błędne pozycje."})
             except asyncio.CancelledError:

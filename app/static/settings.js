@@ -81,7 +81,7 @@ document.querySelector('#save-model').addEventListener('click',async()=>{
 });
 savedModelSelect.addEventListener('change',async()=>{
   const modelId=savedModelSelect.value;
-  if(!modelId){selectedModelId=null;keySourceId=null;displaySettings({api_url:'',model:'',timeout_seconds:120});setSettingsBusy(false);settingsStatus.textContent='Wpisz konfigurację. Możesz ją przetestować, zapisać lub dodać do listy.';return}
+  if(!modelId){selectedModelId=null;keySourceId=null;displaySettings({api_url:'',model:'',timeout_seconds:120,max_output_tokens:16384});setSettingsBusy(false);settingsStatus.textContent='Wpisz konfigurację. Możesz ją przetestować, zapisać lub dodać do listy.';return}
   setSettingsBusy(true);
   try{
     const settings=await settingsRequest(`/api/settings/ai/models/${encodeURIComponent(modelId)}/activate`,{method:'POST'});

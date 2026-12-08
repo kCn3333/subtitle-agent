@@ -466,7 +466,8 @@ def test_unparseable_input_retry_keeps_previous_working_files(client, prepared_j
     (directory/'manifest.json').write_text(json.dumps(changed))
     async def never(*args):raise AssertionError('Malformed input must not reach AI')
     monkeypatch.setattr('app.api.ai_sync.chat_request',never)
-    assert complete_ai(client,endpoint,json=payload).status_code == 502
+    failure = complete_ai(client,endpoint,json=payload)
+    assert failure.status_code == 422 and 'Nie wysłano — błąd napisów' in failure.text
     assert {name:(directory/name).read_bytes() for name in original} == original
     source.write_bytes(text);(directory/'manifest.json').write_bytes(manifest)
     download = client.get(endpoint+'/download')
@@ -487,3 +488,79 @@ def test_metadata_publication_failure_without_previous_result_leaves_no_partial_
     with pytest.raises(OSError):publish_result(tmp_path,staging,'ai-sync')
     assert not (tmp_path/'ai-sync.pl.srt').exists()
     assert not (tmp_path/'ai-sync.json').exists()
+
+
+def test_ass_auto_fallback_and_explicit_choice(tmp_path):
+    from app.api.ai_sync import choose_polish
+    from app.services.alignment import sha256
+    from app.services.ai_sync import SubtitleInputError
+    srt = tmp_path / 'candidate-001.pl.srt'
+    srt.write_text('5\n00:02:10,880 --> 00:02:10,880\nPolski tekst.')
+    ass = tmp_path / 'candidate-002.pl.ass'
+    ass.write_text(r"""[Events]
+Format: End, Start, Style, Text
+Comment: 0:00:01.00,0:00:00.00,Default,komentarz
+Dialogue: 0:00:02.00,0:00:01.00,Song,{\i1}Żółć, gęślą\Ndrugi wiersz
+Dialogue: 0:00:02.00,0:00:01.00,Song,{\p1}m 2 4 l 6 8
+Dialogue: 0:00:02.00,0:00:01.00,Song,{\move(1,2,3,4)}A
+""")
+    entries = [{'archiveName': path.name, 'sha256': sha256(path)} for path in (ass, srt)]
+    picked, cues, reason = choose_polish(tmp_path, entries, None)
+    assert picked == entries[0] and [cue.raw_text for cue in cues] == ['Żółć, gęślą\ndrugi wiersz']
+    assert '00:02:10,880 → 00:02:10,880 · zerowy czas trwania' in reason
+    with pytest.raises(SubtitleInputError, match='dostępna alternatywa: candidate-002.pl.ass'):
+        choose_polish(tmp_path, entries, srt.name)
+
+
+def test_response_budget_metadata_and_retry_header():
+    from app.services.ai_health import model_output_limit
+    from tests.test_directory_ai import provider_denial
+    info = {'id': 'example', 'context_length': 1310720}
+    assert model_output_limit(json.dumps({'data': [info]}), 'example') is None
+    info['top_provider'] = {'max_completion_tokens': 32768}
+    assert model_output_limit(json.dumps({'data': [info]}), 'example') == 32768
+    refusal = provider_denial(headers={'Retry-After': '60'})
+    assert (refusal.status, refusal.reason, refusal.retry_after, refusal.elapsed_seconds) == (402, 'in_flight_budget_exhausted', 60, .239)
+
+
+def test_output_limit_is_checked_before_paid_request(client, prepared_job, monkeypatch):
+    job_id, _ = prepared_job
+    assert client.get('/api/settings/ai').json()['max_output_tokens'] == 16384
+    calls = []
+    async def health(settings):
+        return {'max_output_tokens': 32768}
+    async def never(*args):
+        calls.append(args)
+    monkeypatch.setattr(client.app.state.ai_health, 'check', health)
+    monkeypatch.setattr('app.api.ai_sync.chat_request', never)
+    client.put('/api/settings/ai', json={'max_output_tokens': 1310720})
+    result = complete_ai(client, f'/api/tasks/{job_id}/ai-sync', json={'reference_source_id': 'embedded:4'})
+    assert result.status_code == 422 and '32768' in result.text
+    assert client.get('/api/settings/ai').json()['max_output_tokens'] == 1310720 and not calls
+
+
+def test_single_file_manual_error_then_automatic_ass_result(client, prepared_job, monkeypatch):
+    from app.services.alignment import sha256
+    job, directory = prepared_job
+    data = json.loads((directory / 'manifest.json').read_text())
+    original = data['polish_candidates'][0]
+    srt = directory / original['archiveName']
+    srt.write_text('1\n00:00:02,000 --> 00:00:02,000\nTekst.')
+    original['sha256'] = sha256(srt)
+    ass = srt.with_suffix('.ass')
+    ass.write_text('[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.00,0:00:02.00,Żółć, śnieg.\n')
+    data['polish_candidates'].append({'archiveName': 'polish/original.pl.ass', 'sha256': sha256(ass)})
+    (directory / 'manifest.json').write_text(json.dumps(data))
+    calls = []
+    async def reply(settings, prompt, data):
+        calls.append(data['polish'][0]['text'])
+        return {'segments': [{'id': 'pl:1', 'start_ms': 1000, 'end_ms': 2000}]}, .1, None
+    monkeypatch.setattr('app.api.ai_sync.chat_request', reply)
+    url = f'/api/tasks/{job}/ai-sync'
+    selection = {'reference_source_id': 'embedded:4'}
+    failed = complete_ai(client, url, json={**selection, 'polish_file': original['archiveName']})
+    assert failed.status_code == 422 and 'dostępna alternatywa: original.pl.ass' in failed.text and not calls
+    done = complete_ai(client, url, json=selection).json()
+    assert done['inputs'][1]['name'] == 'polish/original.pl.ass'
+    assert 'zerowy czas trwania' in done['selection_reason'] and calls == ['Żółć, śnieg.']
+    assert 'Żółć, śnieg.' in client.get(url+'/download').text

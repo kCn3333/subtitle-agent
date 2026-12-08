@@ -7,10 +7,10 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict
 
-from app.services.ai_sync import (ModelConfiguration, ModelLimitError, ApiSettings, AiSyncError, AiSyncNeedsReview, SYNC_INSTRUCTION, chat_request,
+from app.services.ai_sync import (ModelConfiguration, ModelLimitError, ProviderRefusal, SubtitleInputError, ApiSettings, AiSyncError, AiSyncNeedsReview, SYNC_INSTRUCTION, chat_request,
                                   read_cues, segments, validate_result, TRANSLATION_INSTRUCTION, validate_translation)
 from app.services.alignment import sha256, write_preview
-from app.services.ai_console import capture
+from app.services.ai_console import capture, emit
 from app.services.artifact_retention import validated_job_directory
 from app.services.operation_queue import JobBusy
 from app.services.directory_ai import (DirectoryRequest, describe_inputs, process_directory,
@@ -102,6 +102,7 @@ async def save_settings(payload: ApiSettings, request: Request):
 @router.post("/api/settings/ai/test", status_code=202)
 async def test_connection(request: Request, payload: ModelConfiguration | None = None):
     settings = resolve_configuration(request, payload) if payload else request.app.state.ai_settings.get().model_copy(deep=True)
+    await validate_output_limit(request, settings)
     return request.app.state.ai_queue.submit({'mode':'test', 'title':'Test połączenia API'},
                                            lambda: execute_test(request, settings))
 
@@ -157,7 +158,7 @@ def input_file(directory: Path, entry: dict, name_key: str) -> Path:
     if (not name or Path(name).is_absolute() or ".." in Path(name).parts
             or not path.resolve().is_relative_to(directory.resolve())
             or any(part.is_symlink() for part in (path, *path.parents) if part != directory.parent)
-            or path.suffix.lower() != ".srt" or not path.is_file()
+            or path.suffix.lower() not in {".srt", ".ass"} or not path.is_file()
             or sha256(path) != entry.get("sha256")):
         raise error("Plik napisów jest niedostępny lub zmienił się; przygotuj workpack ponownie")
     return path
@@ -232,6 +233,14 @@ async def directory_inputs(job_id: str, request: Request):
     return describe_inputs(request, job_id)
 
 
+async def validate_output_limit(request, settings):
+    if settings.max_output_tokens:
+        metadata = await request.app.state.ai_health.check(settings)
+        maximum = metadata.get('max_output_tokens')
+        if maximum and settings.max_output_tokens > maximum:
+            raise error(f'Limit odpowiedzi {settings.max_output_tokens} przekracza maksimum modelu ({maximum} tokenów)')
+
+
 async def process(job_id, payload, request, pipeline):
     if isinstance(payload, DirectoryRequest):
         return await process_directory(request, job_id, payload, pipeline)
@@ -252,6 +261,12 @@ async def process(job_id, payload, request, pipeline):
     return queue.submit(state, lambda: execute(job_id, submitted, request, pipeline, settings, expected_manifest))
 
 
+def eligible_polish(data):
+    return [entry for entry in data.get('polish_candidates', [])
+                      if entry.get('eligibleByDefault', True)
+                      and Path(entry.get('archiveName', '')).suffix.lower() in {'.srt', '.ass'}]
+
+
 def validate_inputs(job_id, payload, request, pipeline, batch_parent=None):
     directory, report = prepared(request, job_id, pipeline, batch_parent)
     data = manifest(directory)
@@ -263,18 +278,39 @@ def validate_inputs(job_id, payload, request, pipeline, batch_parent=None):
         raise error('Wybrano inną referencję; najpierw zbuduj ponownie workpack z tą referencją')
     english_entries = [entry for entry in reference.get('files', [])
                        if Path(entry.get('name', '')).name in {'selected.eng.srt','selected.eng.ocr.srt','selected.ref.srt','selected.ref.ocr.srt'}]
-    polish_entries = [entry for entry in data.get('polish_candidates', []) if entry.get('archiveName') == payload.polish_file and entry.get('eligibleByDefault', True)]
+    polish_entries = eligible_polish(data)
     if len(english_entries) != 1:
         raise error('Brak przygotowanej tekstowej referencji; zakończ ekstrakcję/OCR')
-    if pipeline != 'PREPARE_TRANSLATION' and len(polish_entries) != 1:
-        raise error('Wybierz przygotowany polski plik SRT')
     input_file(directory, english_entries[0], 'name')
     if pipeline != 'PREPARE_TRANSLATION':
-        input_file(directory, polish_entries[0], 'archiveName')
+        candidates = [entry for entry in polish_entries
+                      if payload.polish_file is None or entry['archiveName'] == payload.polish_file]
+        if not candidates:
+            raise error('Wybierz przygotowany polski plik SRT lub ASS')
+        for entry in candidates:
+            input_file(directory, entry, 'archiveName')
     duration = data.get('media', {}).get('duration_ms')
     if type(duration) is not int or duration <= 0:
         raise error('Brak poprawnego czasu trwania filmu')
     return directory, report, data, reference, selected, english_entries, polish_entries
+
+
+def choose_polish(directory, entries, requested):
+    ordered = sorted(entries, key=lambda e: (requested is not None and e['archiveName'] != requested,
+                                             Path(e['archiveName']).suffix.lower() != '.srt'))
+    failures = []
+    for entry in ordered:
+        path = input_file(directory, entry, 'archiveName')
+        try:
+            cues = read_cues(path, 'pl')
+        except SubtitleInputError as exc:
+            failures.append(str(exc))
+            continue
+        if requested is not None and entry['archiveName'] != requested:
+            raise SubtitleInputError(f'{failures[0]} · dostępna alternatywa: {path.name}')
+        reason = f"{'; '.join(failures)} · automatycznie wybrano {path.name}" if failures else None
+        return entry, cues, reason
+    raise SubtitleInputError('; '.join(failures))
 
 
 def set_phase(request, job_id, phase, batch_parent=None):
@@ -284,16 +320,15 @@ def set_phase(request, job_id, phase, batch_parent=None):
 
 
 async def execute(job_id, payload, request, pipeline, settings, expected_manifest, batch_parent=None):
+    if not batch_parent:
+        await validate_output_limit(request, settings)
     translation = pipeline == "PREPARE_TRANSLATION"
     stem = "ai-translation" if translation else "ai-sync"
     directory, report, data, reference, selected, english_entries, polish_entries = validate_inputs(job_id, payload, request, pipeline, batch_parent)
     if sha256(directory / 'manifest.json') != expected_manifest:
         raise error('Dane workpacka zmieniły się podczas oczekiwania. Przygotuj go ponownie.', 409)
     english_path = input_file(directory, english_entries[0], "name")
-    polish_path = None if translation else input_file(directory, polish_entries[0], "archiveName")
     inputs = [(english_entries[0], "name")]
-    if not translation:
-        inputs.append((polish_entries[0], "archiveName"))
     digest = sha256(directory / "manifest.json")
     duration = data.get("media", {}).get("duration_ms")
     if type(duration) is not int or duration <= 0:
@@ -306,8 +341,15 @@ async def execute(job_id, payload, request, pipeline, settings, expected_manifes
             english = read_cues(english_path, "en" if language in {"eng", "en", "english"} else "ref")
             data = {"duration_ms": duration, "reference_language": language,
                     "english" if english[0].cue_id.startswith("en:") else "reference": segments(english)}
-            polish = read_cues(polish_path, "pl") if polish_path else None
-            if polish is not None:
+            if not translation:
+                entry, polish, selection_reason = choose_polish(directory, polish_entries, payload.polish_file)
+                inputs.append((entry, 'archiveName'))
+                if batch_parent:
+                    state = request.app.state.ai_operations[batch_parent]
+                    state['items'][state['current_index']].update(used_polish_file=entry['archiveName'],
+                                                                 selection_reason=selection_reason)
+                if selection_reason:
+                    emit('INFO', f"{request.app.state.jobs.get(job_id)['display_title']} · {selection_reason}")
                 data['polish'] = segments(polish)
             set_phase(request, job_id, 'Oczekiwanie na odpowiedź modelu', batch_parent)
             result, elapsed, usage = await chat_request(settings,
@@ -342,6 +384,9 @@ async def execute(job_id, payload, request, pipeline, settings, expected_manifes
                            "filename": filename,
                            "inputs": [{"name": entry[name_key], "sha256": entry["sha256"]}
                                       for entry, name_key in inputs]}
+                if not translation:
+                    summary['selection_reason'] = selection_reason
+                    summary['automatic_selection'] = payload.polish_file is None
                 if batch_parent:
                     summary['settings_sha256'] = settings_digest(settings)
                 temporary = staging / f"{stem}.json"
@@ -351,6 +396,12 @@ async def execute(job_id, payload, request, pipeline, settings, expected_manifes
                         request.app.state.jobs.archive.capture(request.app.state.jobs.get(job_id))
                 publish_result(directory, staging, stem)
             return summary
+    except SubtitleInputError as exc:
+        raise error(f"{request.app.state.jobs.get(job_id)['display_title']} · Nie wysłano — błąd napisów · {exc}") from exc
+    except ProviderRefusal as exc:
+        refusal = error(str(exc), exc.status, exc.elapsed_seconds)
+        refusal.detail.update(provider_status=exc.status, reason=exc.reason, retry_after=exc.retry_after)
+        raise refusal from exc
     except AiSyncNeedsReview as exc:
         failure = error(str(exc), 422, elapsed, usage)
         failure.detail.update(exc.review, code='AI_SYNC_NEEDS_REVIEW')
@@ -412,6 +463,13 @@ async def translation_download(job_id: str, request: Request):
         raise error("Brak poprawnego wyniku tłumaczenia", 404)
     return FileResponse(directory / "ai-translation.pl.srt", media_type="application/x-subrip",
                         filename=result['filename'])
+
+
+@router.post('/api/ai-operations/{operation_id}/cancel-wait')
+async def cancel_retry(operation_id: str, request: Request):
+    if not request.app.state.ai_queue.cancel_wait(operation_id):
+        raise error('Operacja nie oczekuje już na ponowienie', 409)
+    return {'ok': True}
 
 
 @router.get("/api/settings/ai/console")

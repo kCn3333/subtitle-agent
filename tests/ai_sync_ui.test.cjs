@@ -64,6 +64,7 @@ test('invalid response displays error without download',async()=>{
 });
 test('result from different Polish file is not displayed',async()=>{
   const {get,context}=await setup();
+  get('#ai-polish').value='polish/a.srt';
   context.showAiResult({cue_count:1,elapsed_seconds:1,inputs:[{}, {name:'polish/b.srt'}]},'job');
   assert.equal(get('#ai-download').hidden,true);
 });
@@ -345,7 +346,7 @@ test('diagnostic Polish materials are excluded from AI choices in a mixed workpa
     selectedEnglish:{streamIndex:4},polishCandidates:[
       {archiveName:'polish/review.srt',originalName:'review.srt',eligibleByDefault:false},
       {archiveName:'polish/ready.srt',originalName:'ready.srt',eligibleByDefault:true}]}});
-  assert.deepEqual(Array.from(get('#ai-polish').options,item=>item.value),['polish/ready.srt']);
+  assert.deepEqual(Array.from(get('#ai-polish').options,item=>item.value),['','polish/ready.srt']);
 });
 
 test('subtitle coverage warns strictly below 90% using Polish/reference counts',async t=>{
@@ -438,5 +439,21 @@ test('review on page load without prior success keeps download hidden and displa
   assert.match(get('#ai-sync-status').textContent,/nie jest w języku polskim/);
   assert.equal(get('#ai-download').hidden,true);
   assert.equal(get('#ai-result-status').hidden,true);
+  assert.equal(get('#ai-sync-button').disabled,false);
+});
+
+test('budget wait stays cancellable and paused batch offers resume',async()=>{
+  const directory=directoryFixture(),state={batch:true,status:'running',mode:'sync',operation_id:'retry',
+    retry_at:'2026-12-07T17:59:26Z',phase:'S01E26 · HTTP 402 · następna próba za 120 s'};
+  directory.inputs.limit_warning='Wysoki limit odpowiedzi: 1310720';
+  const {get,context}=await setup(undefined,state,directory);
+  assert.equal(get('#ai-limit-warning').hidden,false);
+  assert.equal(get('#ai-cancel-wait').hidden,false);
+  assert.match(get('#ai-sync-status').textContent,/120 s/);
+  Object.assign(state,{status:'paused',error:{message:'Anulowano oczekiwanie'}});
+  await context.refreshAiStatus();
+  assert.match(context.formatAiCostSummary({batch:true,reused_count:0,file_count:0,failed_count:0,pause_reason:'HTTP 402'}),/API nie podało kosztu/);
+  assert.equal(get('#ai-cancel-wait').hidden,true);
+  assert.equal(get('#ai-sync-button-label').textContent,'Wznów zadanie');
   assert.equal(get('#ai-sync-button').disabled,false);
 });

@@ -15,7 +15,7 @@ function formatAiMetrics(result,includeCost=true){
   return parts.join(' · ');
 }
 function formatAiCostSummary(result){
-  if(result.batch&&result.reused_count===result.file_count&&!result.failed_count)return `Wykorzystano ${result.reused_count} zapisanych wyników. Koszt nowych żądań: 0.`;
+  if(result.batch&&!result.pause_reason&&result.reused_count===result.file_count&&!result.failed_count)return `Wykorzystano ${result.reused_count} zapisanych wyników. Koszt nowych żądań: 0.`;
   const cost=result.total_cost??result.usage?.cost;
   return hasAiCost(cost)?`Koszt całej operacji: ${aiCostText(cost,result.usage)}.`:'Koszt całej operacji: API nie podało kosztu.';
 }

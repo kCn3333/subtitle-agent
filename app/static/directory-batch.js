@@ -388,7 +388,7 @@ function renderDirectoryAiProgress(state) {
     const status =
       row.status === 'completed'
         ? 'ready'
-        : row.status === 'failed'
+        : row.status === 'skipped' ? 'skipped' : row.status === 'failed'
           ? 'failed'
           : row.status === 'running'
             ? state.status === 'running'
@@ -405,7 +405,7 @@ function renderDirectoryAiProgress(state) {
       resultStatus: undefined,
     };
   });
-  const finished = rows.filter((row) => ['completed', 'failed'].includes(row.status)).length;
+  const finished = rows.filter((row) => ['completed', 'failed', 'skipped'].includes(row.status)).length;
   const progress = rows.length ? Math.round((finished / rows.length) * 100) : 0;
   const failed = rows.filter((row) => row.status === 'failed').length;
   const panel = document.querySelector('#ai-batch-progress');

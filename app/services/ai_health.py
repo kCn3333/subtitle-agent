@@ -1,8 +1,26 @@
 """Cached, read-only reachability checks; never invoke paid model inference."""
 import asyncio
+import json
 from time import monotonic
 
 import httpx
+
+
+def model_output_limit(body, model):
+    try:
+        catalog = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(catalog, dict) or not isinstance(catalog.get('data'), list):
+        return None
+    for entry in catalog['data']:
+        if isinstance(entry, dict) and entry.get('id') == model:
+            provider = entry.get('top_provider')
+            for limit in ((provider or {}).get('max_completion_tokens') if isinstance(provider, dict) else None,
+                          entry.get('max_completion_tokens'), entry.get('max_output_tokens')):
+                if type(limit) is int and limit > 0:
+                    return limit
+    return None
 
 
 class ApiHealth:
@@ -27,6 +45,15 @@ class ApiHealth:
                     async with asyncio.timeout(4):
                         async with client.stream('GET', base+'/models', headers=headers) as response:
                             status = response.status_code
+                            limit = None
+                            if status == 200:
+                                body = bytearray()
+                                async for chunk in response.aiter_bytes():
+                                    if len(body) + len(chunk) > 4 * 1024 * 1024:
+                                        break
+                                    body.extend(chunk)
+                                else:
+                                    limit = model_output_limit(body, settings.model)
                         if status in {404,405,501}:
                             async with client.stream('HEAD', base+'/chat/completions', headers=headers) as response:
                                 status = response.status_code
@@ -37,6 +64,8 @@ class ApiHealth:
                            else 'API odrzuciło uwierzytelnienie' if status in {401,403}
                            else f'API odpowiada HTTP {status}; sprawdź konfigurację')
                 result = {'configured':True,'available':available,'message':message}
+                if limit:
+                    result['max_output_tokens'] = limit
             except (httpx.HTTPError, TimeoutError):
                 result = {'configured':True,'available':False,'message':'Brak odpowiedzi API; sprawdź adres i sieć'}
             self.signature,self.checked,self.result = signature,monotonic(),result

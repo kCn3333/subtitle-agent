@@ -168,7 +168,9 @@ def test_partial_ai_failure_can_download_and_retry_without_repaying_completed_ep
     assert first['result']['file_count'] == 2
     assert client.get(f'/api/tasks/{job_id}/ai-sync/download').status_code == 200
     second_calls = model(monkeypatch)
-    assert client.put('/api/settings/ai', json={'timeout_seconds': 300}).status_code == 200
+    profile = client.get('/api/settings/ai').json()
+    profile.pop('api_key_set')
+    assert client.put('/api/settings/ai', json={**profile, 'timeout_seconds': 300}).status_code == 200
     second = wait_operation(client, start_ai(client, job_id, payload)['operation_id'])
     assert second['status'] == 'completed'
     assert second['result']['reused_count'] == 2
@@ -307,3 +309,123 @@ def test_long_episode_names_keep_srt_extensions_in_results_zip(client, settings,
     with zipfile.ZipFile(io.BytesIO(client.get(f'/api/tasks/{job_id}/ai-sync/download').content)) as bundle:
         manifest = json.loads(bundle.read('manifest.json'))
         assert manifest['items'][0]['output']['name'].endswith('.pl.srt')
+
+
+def provider_denial(reason='in_flight_budget_exhausted', headers=None):
+    import httpx
+    from app.services.ai_sync import ProviderRefusal
+    response = httpx.Response(402, headers=headers, json={'error': {
+        'message': 'This request would exceed your available credits given your current in-flight requests.',
+        'metadata': {'reason': reason, 'headers': {'Retry-After': '120'}}}})
+    return ProviderRefusal(response, response.content, .239)
+
+
+def test_same_episode_waits_for_budget_then_resume_reuses_success(client, settings, monkeypatch):
+    from app.api import ai_sync
+    from tests.helpers import wait_status
+    directory = season(settings, 2)
+    for path in directory.iterdir():
+        path.rename(path.with_name(path.name.replace('E01', 'E26').replace('E02', 'E27')))
+    configure(monkeypatch)
+    job = submit(client, directory)
+    wait_batch(client, job)
+    payload = choices(client, job)
+    clock = 0
+    calls = []
+
+    async def wait(operation, seconds):
+        nonlocal clock
+        assert seconds == 120
+        state = client.app.state.ai_queue.status(operation)
+        assert [x['status'] for x in state['items']] == ['running', 'pending']
+        assert state['retry_at']
+        clock += seconds
+        return False
+
+    import httpx
+    from app.services.ai_sync import chat_request
+    def transport(request):
+        body = json.loads(request.content)
+        data = json.loads(body['messages'][1]['content'])
+        ep = data['english'][0]['text'].split('S01E')[1][:2]
+        calls.append((ep, clock))
+        if len(calls) in {1, 3}:
+            reason = 'in_flight_budget_exhausted' if len(calls) == 1 else 'insufficient_credits'
+            return httpx.Response(402, json={'error': {
+                'message': 'This request would exceed your available credits given your current in-flight requests.',
+                'code': 402, 'metadata': {'reason': reason, 'limit_source': 'openrouter_in_flight_budget',
+                                          'headers': {'Retry-After': '120'}}}})
+        result = {'segments': [{'id': 'pl:1', 'start_ms': 1000, 'end_ms': 2000}]}
+        return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps(result)}}]})
+
+    async def reply(settings, prompt, data):
+        return await chat_request(settings, prompt, data, httpx.MockTransport(transport))
+
+    client.put('/api/settings/ai', json={'api_url': 'https://openrouter.ai/api/v1', 'model': 'mock'})
+    monkeypatch.setattr(client.app.state.ai_queue, 'wait_retry', wait)
+    monkeypatch.setattr(ai_sync, 'chat_request', reply)
+    operation = start_ai(client, job, payload)['operation_id']
+    paused = wait_status(client, '/api/ai-operations/'+operation, {'paused'})
+    assert calls == [('26', 0), ('26', 120), ('27', 120)]
+    assert [r['status'] for r in paused['items']] == ['completed', 'pending']
+    with zipfile.ZipFile(io.BytesIO(client.get(f'/api/tasks/{job}/ai-sync/download').content)) as bundle:
+        assert [r['status'] for r in json.loads(bundle.read('manifest.json'))['items']] == ['completed', 'pending']
+    done = wait_operation(client, start_ai(client, job, payload)['operation_id'])
+    assert done['result']['reused_count'] == 1 and done['result']['usage'] == {}
+    assert calls == [('26', 0), ('26', 120), ('27', 120), ('27', 120)]
+
+
+@pytest.mark.parametrize('cancel', [True, False])
+def test_retry_limit_and_cancellation(client, settings, monkeypatch, cancel):
+    from tests.helpers import wait_status
+    job_dir = season(settings, 2)
+    configure(monkeypatch)
+    job = submit(client, job_dir)
+    wait_batch(client, job)
+    calls, waits = [], []
+    async def reject(settings, instruction, data):
+        calls.append(data['english'][0]['text'])
+        raise provider_denial()
+    async def wait(operation, seconds):
+        waits.append(seconds)
+        return False
+    if not cancel:
+        monkeypatch.setattr(client.app.state.ai_queue, 'wait_retry', wait)
+    monkeypatch.setattr('app.api.ai_sync.chat_request', reject)
+    operation = start_ai(client, job, choices(client, job))['operation_id']
+    url = '/api/ai-operations/'+operation
+    if cancel:
+        import time
+        deadline = time.monotonic() + 3
+        while not client.get(url).json().get('retry_at'):
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+        assert client.post(url+'/cancel-wait').is_success
+    paused = wait_status(client, url, {'paused'})
+    assert len(calls) == (1 if cancel else 3) and len(set(calls)) == 1
+    assert waits == ([] if cancel else [120, 120])
+    assert [row['status'] for row in paused['items']] == ['pending', 'pending']
+
+
+def test_mixed_directory_accounts_for_skips_bad_srt_and_ass_only(client, settings, monkeypatch):
+    directory = season(settings, 3)
+    configure(monkeypatch, ambiguous=True)
+    srt = next(directory.glob('*E02*.srt'))
+    srt.write_text('1\n00:00:01,000 --> 00:00:02,000\nPolski tekst.\n\n2\n00:00:03,000 --> 00:00:03,000\nBłąd.\n')
+    only_ass = next(directory.glob('*E03*.srt'))
+    only_ass.with_suffix('.ass').write_text('[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.00,0:00:02.00,Polski tekst odcinka 3.\n')
+    only_ass.unlink()
+    job = submit(client, directory)
+    assert wait_batch(client, job)['status'] == 'BATCH_PAUSED'
+    client.post(f'/api/tasks/{job}/batch', json={'action':'skip'})
+    wait_batch(client, job)
+    payload = choices(client, job)
+    calls = model(monkeypatch)
+    done = wait_operation(client, start_ai(client, job, payload)['operation_id'])
+    assert len(calls) == 1 and 'E03' in calls[0]
+    with zipfile.ZipFile(io.BytesIO(client.get(f'/api/tasks/{job}/ai-sync/download').content)) as bundle:
+        rows = json.loads(bundle.read('manifest.json'))['items']
+        assert [r['status'] for r in rows] == ['skipped', 'failed', 'completed']
+        assert 'zerowy czas trwania' in rows[1]['error']
+        assert rows[2]['polish_file'].endswith('.ass')
+    assert done['result']['failed_count'] == 1
