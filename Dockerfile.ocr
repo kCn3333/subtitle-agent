@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 ARG SECONV_VERSION=v5.2.0-rc2
 ARG SECONV_COMMIT=b236dc5bb369e92b2b5b996dc246ac6d4c632f2c
