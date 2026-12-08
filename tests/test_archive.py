@@ -89,6 +89,15 @@ def test_archive_api_and_page(client):
     assert client.get('/api/archive/files/not-a-hash.zip').status_code == 404
 
 
+def test_archive_distinguishes_seasons_by_series(tmp_path):
+    archive = manager_at(tmp_path).archive
+    jobs = [{'media_path': f'/media/anime/{series}/Season 01/', 'created_at': '2026-01-01'}
+            for series in ['Dragon Ball Super (2015) [tvdbid-295068]', 'Inny serial']]
+    titles = archive.list_titles(jobs, 30)
+    assert [entry['title'] for entry in titles] == [
+        'Dragon Ball Super (2015) [tvdbid-295068]/Season 01', 'Inny serial/Season 01']
+
+
 def test_migration_reads_more_than_public_job_list_limit(tmp_path):
     manager = manager_at(tmp_path)
     oldest, directory = add_job(manager, 'Old')
