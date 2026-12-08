@@ -57,9 +57,63 @@ function aiControls(){
   document.querySelector('#ai-result-status').hidden=aiDownload.hidden;
   aiButtonLabel.textContent=aiQueued?'Oczekuje w kolejce…':aiRunning||aiPostPending?'AI pracuje…':aiChecking?'Sprawdzanie stanu…':aiPaused?'Wznów zadanie':'Przekaż do AI';
 }
+function filmRetryLimits(error){
+  const previous=error.max_output_tokens??error.usage?.completion_tokens??0;
+  const maximum=Math.min(error.model_output_limit??2000000,2000000);
+  const limits=[];
+  for(let value=4096;value<maximum&&limits.length<3;value*=2){
+    if(value>previous)limits.push(value);
+  }
+  if(maximum>previous&&limits.length<3)limits.push(maximum);
+  return limits;
+}
+function renderFilmRetries(state,jobId){
+  const panel=document.querySelector('#ai-film-retries');
+  const rows=state.batch?state.items||[]:[{job_id:jobId,name:state.title,limit_error:state.error}];
+  const failed=rows.filter(row=>row.limit_error?.code==='OUTPUT_TOKEN_LIMIT');
+  panel.hidden=!['failed','paused'].includes(state.status)||!failed.length;
+  if(panel.hidden||panel.dataset.operation===state.operation_id)return;
+  panel.dataset.operation=state.operation_id;
+  panel.replaceChildren();
+  for(const row of failed){
+    const group=document.createElement('div'),title=document.createElement('p');
+    title.textContent=`${row.name} · Odpowiedź osiągnęła limit tokenów`;
+    group.append(title);panel.append(group);
+    const limits=filmRetryLimits(row.limit_error);
+    if(!limits.length){
+      const note=document.createElement('p');
+      note.textContent='Osiągnięto maksymalny dostępny limit odpowiedzi.';
+      group.append(note);continue;
+    }
+    const label=document.createElement('label'),select=document.createElement('select');
+    label.textContent='Nowy limit tokenów odpowiedzi';
+    for(const limit of limits){
+      const option=document.createElement('option');
+      option.value=String(limit);option.textContent=limit.toLocaleString('pl-PL');
+      select.append(option);
+    }
+    label.append(select);
+    const button=document.createElement('button');
+    button.type='button';button.textContent='Ponów tylko ten film (płatne żądanie)';
+    group.append(label,button);
+    button.addEventListener('click',async()=>{
+      const limit=Number(select.value);
+      button.disabled=true;
+      try{
+        const response=await fetch(`/api/tasks/${jobId}/retry-film`,{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({operation_id:state.operation_id,film_id:row.job_id,max_output_tokens:limit})});
+        const body=await response.json();
+        if(!response.ok)throw new Error(body.detail?.message||'Nie udało się ponowić filmu.');
+        applyAiState(body,jobId);
+      }catch(error){window.alert(error.message)}
+      finally{button.disabled=false}
+    });
+  }
+}
 function applyAiState(state,jobId,restoreInputs=false){
   if(jobId!==activeJobId||jobId!==aiJobId)return;
   aiChecking=false;
+  renderFilmRetries(state,jobId);
   aiPaused=state.status==='paused';
   aiRetryOperation=state.status==='running'&&state.retry_at?state.operation_id:null;
   document.querySelector('#ai-cancel-wait').hidden=!aiRetryOperation;
@@ -144,6 +198,7 @@ function renderAiSync(job){
   const report=job.report||{};
   aiMessage.className='';
   aiCoverageReport=report;
+  document.querySelector('#ai-film-retries').hidden=true;
   document.querySelector('#ai-limit-warning').hidden=true;
   document.querySelector('#ai-cancel-wait').hidden=true;
   document.querySelector('#ai-batch-progress').hidden=true;

@@ -429,3 +429,56 @@ def test_mixed_directory_accounts_for_skips_bad_srt_and_ass_only(client, setting
         assert 'zerowy czas trwania' in rows[1]['error']
         assert rows[2]['polish_file'].endswith('.ass')
     assert done['result']['failed_count'] == 1
+
+
+def test_length_retries_only_explicit_film_and_repackages_directory(client, settings, monkeypatch):
+    import httpx
+    from app.services.ai_sync import chat_request
+    directory = season(settings, 3)
+    configure(monkeypatch)
+    job = submit(client, directory)
+    wait_batch(client, job)
+    limits = []
+    def respond(request):
+        body = json.loads(request.content)
+        source = json.loads(body['messages'][1]['content'])['english'][0]['text']
+        episode = source.split('S01E')[1][:2]
+        limit = body['max_tokens']
+        limits.append((episode, limit))
+        truncated = episode in {'02', '03'} and limit == 100
+        return httpx.Response(200, json={'choices': [{
+            'finish_reason': 'length' if truncated else 'stop',
+            'message': {'content': '{"segments":[' if truncated else json.dumps(
+                {'segments': [{'id': 'pl:1', 'start_ms': 1000, 'end_ms': 2000}]})}}],
+            'usage': {'completion_tokens': 100, 'cost': 0.01}})
+    async def reply(settings, prompt, data):
+        return await chat_request(settings, prompt, data, httpx.MockTransport(respond))
+    async def health(settings):
+        return {'max_output_tokens': 200}
+    monkeypatch.setattr(client.app.state.ai_health, 'check', health)
+    monkeypatch.setattr('app.api.ai_sync.chat_request', reply)
+    client.put('/api/settings/ai', json={'model': 'mock', 'api_url': 'https://example.test', 'max_output_tokens': 100})
+    state = wait_operation(client, start_ai(client, job, choices(client, job))['operation_id'])
+    ready, second, third = state['items']
+    assert [ready['status'], second['error'], third['error']] == [
+        'completed', 'Odpowiedź osiągnęła limit tokenów', 'Odpowiedź osiągnęła limit tokenów']
+    assert second['limit_error']['model_output_limit'] == 200
+    assert second['limit_error']['usage']['cost'] == .01
+    root = settings.data_root / 'work' / 'jobs'
+    for row in (second, third):
+        assert not (root / row['job_id'] / 'ai-sync.pl.srt').exists()
+    retry = {'operation_id': state['operation_id'], 'film_id': second['job_id'], 'max_output_tokens': 200}
+    url = f'/api/tasks/{job}/retry-film'
+    for invalid in [dict(retry, max_output_tokens=100), dict(retry, max_output_tokens=201),
+                    dict(retry, film_id=ready['job_id'])]:
+        assert client.post(url, json=invalid).status_code == 422
+    assert limits == [('01', 100), ('02', 100), ('03', 100)]
+    accepted = client.post(url, json=retry)
+    assert accepted.status_code == 202
+    retried = wait_operation(client, accepted.json()['operation_id'])
+    assert [row['status'] for row in retried['items']] == ['completed', 'completed', 'failed']
+    assert limits == [('01', 100), ('02', 100), ('03', 100), ('02', 200)]
+    assert client.post(url, json=retry).status_code == 409
+    assert client.get('/api/settings/ai').json()['max_output_tokens'] == 100
+    with zipfile.ZipFile(io.BytesIO(client.get(f'/api/tasks/{job}/ai-sync/download').content)) as bundle:
+        assert len([name for name in bundle.namelist() if name.endswith('.srt')]) == 2

@@ -71,6 +71,10 @@ class ProviderRefusal(AiSyncError):
         super().__init__(f'Dostawca odrzucił żądanie · HTTP {self.status} · {message}', elapsed)
 
 
+class OutputLimitReached(AiSyncError):
+    pass
+
+
 class SubtitleInputError(AiSyncError):
     pass
 
@@ -334,6 +338,8 @@ async def chat_request(settings: ApiSettings, instruction: str, data: dict,
     if not isinstance(choices, list) or not choices:
         raise invalid_response("Odpowiedź API nie zawiera choices[0]")
     choice = choices[0]
+    if isinstance(choice, dict) and choice.get("finish_reason") == "length":
+        raise OutputLimitReached("Odpowiedź osiągnęła limit tokenów", elapsed, usage)
     if not isinstance(choice, dict) or not isinstance(choice.get("message"), dict):
         raise invalid_response("Odpowiedź API nie zawiera choices[0].message")
     if choice.get("finish_reason") not in (None, "stop"):

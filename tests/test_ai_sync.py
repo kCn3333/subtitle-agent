@@ -564,3 +564,31 @@ def test_single_file_manual_error_then_automatic_ass_result(client, prepared_job
     assert done['inputs'][1]['name'] == 'polish/original.pl.ass'
     assert 'zerowy czas trwania' in done['selection_reason'] and calls == ['Żółć, śnieg.']
     assert 'Żółć, śnieg.' in client.get(url+'/download').text
+
+
+def test_length_keeps_previous_single_srt_until_manual_retry(client, prepared_job, monkeypatch):
+    from app.services.ai_sync import OutputLimitReached
+    from tests.helpers import wait_operation
+    job, directory = prepared_job
+    calls = []
+    async def health(settings):
+        return {}
+    async def reply(settings, prompt, data):
+        calls.append(settings.max_output_tokens)
+        if len(calls) == 2:
+            raise OutputLimitReached('Odpowiedź osiągnęła limit tokenów', .2, {'total_tokens': 111})
+        return {'segments': [{'id': 'pl:1', 'start_ms': 1000, 'end_ms': 2000}]}, .1, None
+    monkeypatch.setattr(client.app.state.ai_health, 'check', health)
+    monkeypatch.setattr('app.api.ai_sync.chat_request', reply)
+    url = f'/api/tasks/{job}/ai-sync'
+    payload = {'reference_source_id': 'embedded:4'}
+    assert complete_ai(client, url, json=payload).is_success
+    saved = [(directory / name).read_bytes() for name in ('ai-sync.pl.srt', 'ai-sync.json')]
+    failed = wait_operation(client, client.post(url, json=payload).json()['operation_id'])
+    assert failed['error']['message'] == 'Odpowiedź osiągnęła limit tokenów'
+    assert saved == [(directory / name).read_bytes() for name in ('ai-sync.pl.srt', 'ai-sync.json')]
+    assert calls == [16384, 16384]
+    retried = client.post(f'/api/tasks/{job}/retry-film', json={
+        'film_id': job, 'operation_id': failed['operation_id'], 'max_output_tokens': 32768})
+    assert wait_operation(client, retried.json()['operation_id'])['status'] == 'completed'
+    assert calls == [16384, 16384, 32768]

@@ -97,9 +97,11 @@ def validate_directory(request, job_id, payload, pipeline):
     return directory, described, fingerprints
 
 
-async def process_directory(request, job_id, payload, pipeline):
+async def process_directory(request, job_id, payload, pipeline, *, settings=None, retry_film_id=None, previous=None):
     queue = request.app.state.ai_queue
     intent = {'pipeline': pipeline, **payload.model_dump()}
+    if previous:
+        intent.update(retry_of=previous['operation_id'], film_id=retry_film_id)
     duplicate = queue.existing(job_id, intent)
     if duplicate:
         return duplicate
@@ -107,7 +109,7 @@ async def process_directory(request, job_id, payload, pipeline):
         raise JobBusy('Katalog jest już używany przez operację w kolejce lub w toku.')
     directory, described, fingerprints = validate_directory(request, job_id, payload, pipeline)
     digest = sha256(directory / 'manifest.json')
-    settings = request.app.state.ai_settings.get().model_copy(deep=True)
+    settings = settings or request.app.state.ai_settings.get().model_copy(deep=True)
     submitted = payload.model_copy(deep=True)
     # Preserve episode order even if the client sends selections in a different order.
     order = {row['job_id']: index for index, row in enumerate(described['items'])}
@@ -120,7 +122,15 @@ async def process_directory(request, job_id, payload, pipeline):
                         'status': 'pending' if row['available'] else 'skipped', 'error': row['reason'],
                         'polish_file': selections[row['job_id']].polish_file if row['available'] else None,
                         'reference_source_id': row['reference_source_id']} for row in described['items']]}
-    return queue.submit(state, lambda: execute_directory(request, job_id, submitted, pipeline, settings, digest, fingerprints))
+    if previous:
+        from app.api.ai_sync import error
+        result = directory_result(request, job_id, pipeline)
+        if not result or result['sha256'] != previous.get('result', {}).get('sha256'):
+            raise error('Wyniki katalogu zmieniły się. Przygotuj zadanie ponownie.', 409)
+        state['items'] = [dict(row) for row in previous['items']]
+    return queue.submit(state, lambda: execute_directory(request, job_id, submitted, pipeline, settings,
+                                                         digest, fingerprints, retry_film_id))
+
 
 
 def sum_usage(metrics):
@@ -165,7 +175,7 @@ async def run_with_budget_wait(request, state, row, run_episode):
             state.pop('retry_at', None)
 
 
-async def execute_directory(request, job_id, payload, pipeline, settings, digest, fingerprints):
+async def execute_directory(request, job_id, payload, pipeline, settings, digest, fingerprints, retry_film_id=None):
     from app.api.ai_sync import choose_polish, eligible_polish, error, execute, manifest, saved_result, SyncRequest, validate_output_limit
     manager, queue = request.app.state.jobs, request.app.state.ai_queue
     await validate_output_limit(request, settings)
@@ -174,24 +184,36 @@ async def execute_directory(request, job_id, payload, pipeline, settings, digest
     if sha256(directory / 'manifest.json') != digest or current != fingerprints:
         raise error('Dane katalogu zmieniły się podczas oczekiwania; przygotuj je ponownie.', 409)
     stem = 'ai-translation' if pipeline == 'PREPARE_TRANSLATION' else 'ai-sync'
-    (directory / f'{stem}-batch.json').unlink(missing_ok=True)
+    if not retry_film_id:
+        (directory / f'{stem}-batch.json').unlink(missing_ok=True)
     state = request.app.state.ai_operations[job_id]
     metrics, elapsed, outputs = [], 0, []
     paused = None
     positions = {row['job_id']: i for i, row in enumerate(state['items'])}
+    if retry_film_id:
+        for row in state['items']:
+            if row['status'] == 'completed':
+                summary = saved_result(directory.parent / row['job_id'], stem)
+                if not summary:
+                    raise error('Zapisany wynik jest niedostępny', 409)
+                outputs.append({'job_id': row['job_id'], 'name': row['name'], 'summary': summary})
+                row['reused'] = True
     for item in payload.items:
+        if retry_film_id and item.job_id != retry_film_id:
+            continue
         index = positions[item.job_id]
         if sha256(directory / 'manifest.json') != digest:
             raise error('Workpack katalogu zmienił się podczas pracy AI', 409)
         row = state['items'][index]
-        row['status'] = 'running'
+        row.pop('limit_error', None)
+        row.update(status='running', error=None)
         state.update(current_index=index, current_item=row['name'],
                      phase=f"{index + 1}/{len(state['items'])} · {row['name']} · Przygotowanie danych")
         queue.save(state)
         child_dir = directory.parent / item.job_id
         try:
             cached = saved_result(child_dir, stem)
-            reuse = bool(cached and cached.get('settings_sha256') == settings_digest(settings))
+            reuse = bool(not retry_film_id and cached and cached.get('settings_sha256') == settings_digest(settings))
             if reuse and pipeline == 'PREPARE_SYNC':
                 expected_polish = item.polish_file
                 if expected_polish is None and not cached.get('automatic_selection'):
@@ -225,6 +247,8 @@ async def execute_directory(request, job_id, payload, pipeline, settings, digest
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, dict) else {'message': str(exc.detail)}
             row.update(status='failed', error=detail.get('message', 'Przetwarzanie AI nie powiodło się'))
+            if detail.get('code') == 'OUTPUT_TOKEN_LIMIT':
+                row['limit_error'] = detail
             metrics.append(detail.get('usage') or {})
             elapsed += detail.get('elapsed_seconds') or 0
         except Exception:
@@ -238,6 +262,8 @@ async def execute_directory(request, job_id, payload, pipeline, settings, digest
                   reused_count=sum(row.get('reused', False) for row in state['items']))
     if paused:
         result['pause_reason'] = paused
+    elif retry_film_id and any(row['status'] == 'pending' for row in state['items']):
+        result['pause_reason'] = 'Pozostałe odcinki oczekują na ręczne wznowienie katalogu'
     result['total_cost'] = result['usage'].get('cost')
     temporary = directory / f'.{stem}-batch.json.tmp'
     write_json(temporary, result)
