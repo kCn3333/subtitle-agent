@@ -57,6 +57,16 @@ function aiControls(){
   document.querySelector('#ai-result-status').hidden=aiDownload.hidden;
   aiButtonLabel.textContent=aiQueued?'Oczekuje w kolejce…':aiRunning||aiPostPending?'AI pracuje…':aiChecking?'Sprawdzanie stanu…':aiPaused?'Wznów zadanie':'Przekaż do AI';
 }
+function filmRetryLimits(error){
+  const previous=error.max_output_tokens??error.usage?.completion_tokens??0;
+  const maximum=Math.min(error.model_output_limit??2000000,2000000);
+  const limits=[];
+  for(let value=4096;value<maximum&&limits.length<3;value*=2){
+    if(value>previous)limits.push(value);
+  }
+  if(maximum>previous&&limits.length<3)limits.push(maximum);
+  return limits;
+}
 function renderFilmRetries(state,jobId){
   const panel=document.querySelector('#ai-film-retries');
   const rows=state.batch?state.items||[]:[{job_id:jobId,name:state.title,limit_error:state.error}];
@@ -66,18 +76,28 @@ function renderFilmRetries(state,jobId){
   panel.dataset.operation=state.operation_id;
   panel.replaceChildren();
   for(const row of failed){
+    const group=document.createElement('div'),title=document.createElement('p');
+    title.textContent=`${row.name} · Odpowiedź osiągnęła limit tokenów`;
+    group.append(title);panel.append(group);
+    const limits=filmRetryLimits(row.limit_error);
+    if(!limits.length){
+      const note=document.createElement('p');
+      note.textContent='Osiągnięto maksymalny dostępny limit odpowiedzi.';
+      group.append(note);continue;
+    }
+    const label=document.createElement('label'),select=document.createElement('select');
+    label.textContent='Nowy limit tokenów odpowiedzi';
+    for(const limit of limits){
+      const option=document.createElement('option');
+      option.value=String(limit);option.textContent=limit.toLocaleString('pl-PL');
+      select.append(option);
+    }
+    label.append(select);
     const button=document.createElement('button');
-    button.type='button';
-    button.textContent=`${row.name} · Odpowiedź osiągnęła limit tokenów · Ponów tylko ten film…`;
+    button.type='button';button.textContent='Ponów tylko ten film (płatne żądanie)';
+    group.append(label,button);
     button.addEventListener('click',async()=>{
-      const previous=row.limit_error.max_output_tokens;
-      const value=window.prompt(`Nowy limit tokenów odpowiedzi dla filmu „${row.name}” (poprzedni: ${previous??'domyślny API'}). Potwierdzenie wyśle płatne żądanie.`);
-      if(value===null)return;
-      const limit=Number(value);
-      if(!Number.isSafeInteger(limit)||limit<=(previous||0)||limit>2000000){
-        window.alert('Podaj wyższy całkowity limit, maksymalnie 2000000.');
-        return;
-      }
+      const limit=Number(select.value);
       button.disabled=true;
       try{
         const response=await fetch(`/api/tasks/${jobId}/retry-film`,{method:'POST',headers:{'Content-Type':'application/json'},
@@ -88,7 +108,6 @@ function renderFilmRetries(state,jobId){
       }catch(error){window.alert(error.message)}
       finally{button.disabled=false}
     });
-    panel.append(button);
   }
 }
 function applyAiState(state,jobId,restoreInputs=false){

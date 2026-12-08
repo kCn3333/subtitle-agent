@@ -437,7 +437,9 @@ async def execute(job_id, payload, request, pipeline, settings, expected_manifes
             return summary
     except OutputLimitReached as exc:
         failure = error(str(exc), 422, exc.elapsed_seconds, exc.usage)
-        failure.detail.update(code='OUTPUT_TOKEN_LIMIT', max_output_tokens=settings.max_output_tokens)
+        metadata = await request.app.state.ai_health.check(settings)
+        failure.detail.update(code='OUTPUT_TOKEN_LIMIT', max_output_tokens=settings.max_output_tokens,
+                              model_output_limit=metadata.get('max_output_tokens'))
         raise failure from exc
     except SubtitleInputError as exc:
         raise error(f"{request.app.state.jobs.get(job_id)['display_title']} · Nie wysłano — błąd napisów · {exc}") from exc

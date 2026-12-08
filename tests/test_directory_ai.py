@@ -462,6 +462,7 @@ def test_length_retries_only_explicit_film_and_repackages_directory(client, sett
     ready, second, third = state['items']
     assert [ready['status'], second['error'], third['error']] == [
         'completed', 'Odpowiedź osiągnęła limit tokenów', 'Odpowiedź osiągnęła limit tokenów']
+    assert second['limit_error']['model_output_limit'] == 200
     assert second['limit_error']['usage']['cost'] == .01
     root = settings.data_root / 'work' / 'jobs'
     for row in (second, third):

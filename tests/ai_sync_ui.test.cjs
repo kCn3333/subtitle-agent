@@ -462,16 +462,28 @@ test('film retry waits for explicit limit and posts only the selected episode',a
   const state={status:'failed',operation_id:'old',batch:true,mode:'sync',error:{message:'Błędy'},
     items:[{job_id:'e26',name:'E26',status:'failed',limit_error:{code:'OUTPUT_TOKEN_LIMIT',max_output_tokens:100}}]};
   const {get,context}=await setup(undefined,state,directoryFixture());
-  const button=get('#ai-film-retries').options[0];
-  assert.match(button.textContent,/E26 · Odpowiedź osiągnęła limit tokenów/);
-  context.window={prompt:()=>null};
-  await button.handlers.click();
+  const group=get('#ai-film-retries').options[0];
+  const [title,label,button]=group.options;
+  assert.match(title.textContent,/E26 · Odpowiedź osiągnęła limit tokenów/);
+  const select=label.options[0];
+  assert.deepEqual(select.options.map(option=>option.value),['4096','8192','16384']);
+  select.value='8192';
+  await context.refreshAiStatus();
+  assert.equal(get('#ai-film-retries').options[0],group);
   assert.equal(context.sent.length,0);
-  context.window.prompt=()=>'200';
   context.fetch=async(url,options)=>{
     context.sent.push({url,body:JSON.parse(options.body)});
     return {ok:true,json:async()=>({status:'queued',operation_id:'new',mode:'sync'})};
   };
   await button.handlers.click();
-  assert.deepEqual(context.sent,[{url:'/api/tasks/job/retry-film',body:{operation_id:'old',film_id:'e26',max_output_tokens:200}}]);
+  assert.deepEqual(context.sent,[{url:'/api/tasks/job/retry-film',body:{operation_id:'old',film_id:'e26',max_output_tokens:8192}}]);
+});
+
+test('retry choices respect previous and model-specific limits',async()=>{
+  const {context}=await setup();
+  const presets=error=>Array.from(context.filmRetryLimits(error));
+  assert.deepEqual(presets({max_output_tokens:16384}),[32768,65536,131072]);
+  assert.deepEqual(presets({max_output_tokens:16384,model_output_limit:24000}),[24000]);
+  assert.deepEqual(presets({max_output_tokens:24000,model_output_limit:24000}),[]);
+  assert.deepEqual(presets({max_output_tokens:null,usage:{completion_tokens:8192},model_output_limit:32000}),[16384,32000]);
 });
