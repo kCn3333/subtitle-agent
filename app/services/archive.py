@@ -28,6 +28,13 @@ def title_key(job: dict) -> str:
     return os.path.normpath(job['media_path'])
 
 
+def archive_title(key: str) -> str:
+    path = Path(key)
+    if path.parent.name and re.fullmatch(r'(?:season|sezon|s)[ ._-]*\d+', path.name, re.IGNORECASE):
+        return f'{path.parent.name}/{path.name}'
+    return path.stem
+
+
 class ArchiveStore:
     def __init__(self, db_path: Path, data_root: Path):
         self.db_path = db_path
@@ -152,7 +159,7 @@ class ArchiveStore:
                 path.unlink()
 
     def list_titles(self, jobs: list[dict], maximum: int):
-        titles = {key: {'date': job['created_at'], 'title': Path(key).stem,
+        titles = {key: {'date': job['created_at'], 'title': archive_title(key),
                         'workpacks': [], 'subtitles': []}
                   for key, job in recent_titles(jobs, maximum).items()}
         with self.connect() as db:

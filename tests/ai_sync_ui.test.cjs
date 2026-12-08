@@ -64,6 +64,7 @@ test('invalid response displays error without download',async()=>{
 });
 test('result from different Polish file is not displayed',async()=>{
   const {get,context}=await setup();
+  get('#ai-polish').value='polish/a.srt';
   context.showAiResult({cue_count:1,elapsed_seconds:1,inputs:[{}, {name:'polish/b.srt'}]},'job');
   assert.equal(get('#ai-download').hidden,true);
 });
@@ -345,7 +346,7 @@ test('diagnostic Polish materials are excluded from AI choices in a mixed workpa
     selectedEnglish:{streamIndex:4},polishCandidates:[
       {archiveName:'polish/review.srt',originalName:'review.srt',eligibleByDefault:false},
       {archiveName:'polish/ready.srt',originalName:'ready.srt',eligibleByDefault:true}]}});
-  assert.deepEqual(Array.from(get('#ai-polish').options,item=>item.value),['polish/ready.srt']);
+  assert.deepEqual(Array.from(get('#ai-polish').options,item=>item.value),['','polish/ready.srt']);
 });
 
 test('subtitle coverage warns strictly below 90% using Polish/reference counts',async t=>{
@@ -439,4 +440,50 @@ test('review on page load without prior success keeps download hidden and displa
   assert.equal(get('#ai-download').hidden,true);
   assert.equal(get('#ai-result-status').hidden,true);
   assert.equal(get('#ai-sync-button').disabled,false);
+});
+
+test('budget wait stays cancellable and paused batch offers resume',async()=>{
+  const directory=directoryFixture(),state={batch:true,status:'running',mode:'sync',operation_id:'retry',
+    retry_at:'2026-12-07T17:59:26Z',phase:'S01E26 · HTTP 402 · następna próba za 120 s'};
+  directory.inputs.limit_warning='Wysoki limit odpowiedzi: 1310720';
+  const {get,context}=await setup(undefined,state,directory);
+  assert.equal(get('#ai-limit-warning').hidden,false);
+  assert.equal(get('#ai-cancel-wait').hidden,false);
+  assert.match(get('#ai-sync-status').textContent,/120 s/);
+  Object.assign(state,{status:'paused',error:{message:'Anulowano oczekiwanie'}});
+  await context.refreshAiStatus();
+  assert.match(context.formatAiCostSummary({batch:true,reused_count:0,file_count:0,failed_count:0,pause_reason:'HTTP 402'}),/API nie podało kosztu/);
+  assert.equal(get('#ai-cancel-wait').hidden,true);
+  assert.equal(get('#ai-sync-button-label').textContent,'Wznów zadanie');
+  assert.equal(get('#ai-sync-button').disabled,false);
+});
+
+test('film retry waits for explicit limit and posts only the selected episode',async()=>{
+  const state={status:'failed',operation_id:'old',batch:true,mode:'sync',error:{message:'Błędy'},
+    items:[{job_id:'e26',name:'E26',status:'failed',limit_error:{code:'OUTPUT_TOKEN_LIMIT',max_output_tokens:100}}]};
+  const {get,context}=await setup(undefined,state,directoryFixture());
+  const group=get('#ai-film-retries').options[0];
+  const [title,label,button]=group.options;
+  assert.match(title.textContent,/E26 · Odpowiedź osiągnęła limit tokenów/);
+  const select=label.options[0];
+  assert.deepEqual(select.options.map(option=>option.value),['4096','8192','16384']);
+  select.value='8192';
+  await context.refreshAiStatus();
+  assert.equal(get('#ai-film-retries').options[0],group);
+  assert.equal(context.sent.length,0);
+  context.fetch=async(url,options)=>{
+    context.sent.push({url,body:JSON.parse(options.body)});
+    return {ok:true,json:async()=>({status:'queued',operation_id:'new',mode:'sync'})};
+  };
+  await button.handlers.click();
+  assert.deepEqual(context.sent,[{url:'/api/tasks/job/retry-film',body:{operation_id:'old',film_id:'e26',max_output_tokens:8192}}]);
+});
+
+test('retry choices respect previous and model-specific limits',async()=>{
+  const {context}=await setup();
+  const presets=error=>Array.from(context.filmRetryLimits(error));
+  assert.deepEqual(presets({max_output_tokens:16384}),[32768,65536,131072]);
+  assert.deepEqual(presets({max_output_tokens:16384,model_output_limit:24000}),[24000]);
+  assert.deepEqual(presets({max_output_tokens:24000,model_output_limit:24000}),[]);
+  assert.deepEqual(presets({max_output_tokens:null,usage:{completion_tokens:8192},model_output_limit:32000}),[16384,32000]);
 });

@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from app.services.ai_sync import AiSyncError, AiSyncNeedsReview
+from app.services.ai_sync import AiSyncError, AiSyncNeedsReview, SubtitleInputError
 from app.services.ai_usage import UsageStore
 
 _sink = ContextVar("ai_console_sink", default=None)
@@ -91,10 +91,15 @@ def capture(store, settings, operation, job_id=None, media_title=None):
     try:
         label = {"TEST":"Test połączenia API", "SYNC":"Synchronizacja przez AI", "TRANSLATE":"Tłumaczenie przez AI"}.get(operation, operation)
         film = f" · Film: {media_title}" if media_title else ""
-        emit("INFO", f"{label}{film} · model: {settings.model} · timeout: {settings.timeout_seconds} s · reasoning: {settings.reasoning_effort or 'domyślne modelu'} · limit wyjścia: {settings.max_output_tokens or 'domyślne API'}")
+        emit("INFO", f"{label}{film} · model: {settings.model} · timeout: {settings.timeout_seconds} s · reasoning: {settings.reasoning_effort or 'domyślne modelu'} · max_tokens na żądanie: {settings.max_output_tokens or 'pominięty (domyślne API)'}")
         yield
     except AiSyncError as exc:
-        emit("WARNING" if isinstance(exc, AiSyncNeedsReview) else "ERROR", str(exc))
+        if isinstance(exc, SubtitleInputError):
+            emit("ERROR", f"Nie wysłano — błąd napisów · {media_title} · {exc}")
+        elif isinstance(exc, AiSyncNeedsReview):
+            emit("WARNING", f"Model zwrócił odpowiedź wymagającą sprawdzenia · {exc}")
+        else:
+            emit("ERROR", str(exc))
         raise
     else:
         emit("SUCCESS", "Wygenerowano gotowy plik SRT do pobrania" if operation in {"SYNC", "TRANSLATE"} else "Zakończono poprawnie")

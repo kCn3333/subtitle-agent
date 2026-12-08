@@ -6,6 +6,8 @@ import re
 import sqlite3
 import uuid
 from dataclasses import replace
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from time import perf_counter
 from typing import Literal
@@ -22,6 +24,59 @@ class AiSyncError(ValueError):
         super().__init__(message)
         self.elapsed_seconds = elapsed_seconds
         self.usage = usage
+
+
+def retry_delay(*values):
+    for value in values:
+        if value is None:
+            continue
+        try:
+            if value.isascii() and value.isdigit():
+                seconds = int(value)
+            else:
+                seconds = math.ceil((parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds())
+            if 0 <= seconds <= 2**31 - 1:
+                return seconds
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return None
+
+
+class ProviderRefusal(AiSyncError):
+    def __init__(self, response, body, elapsed, secret=''):
+        try:
+            envelope = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            envelope = {}
+        error = envelope.get('error') if isinstance(envelope, dict) else None
+        fields = error if isinstance(error, dict) else {}
+        meta = fields.get('metadata')
+        meta = meta if isinstance(meta, dict) else {}
+        headers = meta.get('headers')
+        fallback = next((str(v) for k, v in headers.items() if k.lower() == 'retry-after'), None) if isinstance(headers, dict) else None
+
+        def public(value):
+            text = str(value or '')
+            return (text.replace(secret, '[UKRYTY KLUCZ API]') if secret else text)[:1200]
+
+        self.status = response.status_code
+        self.reason = public(meta.get('reason'))
+        self.retry_after = retry_delay(response.headers.get('retry-after'), fallback)
+        message = public(fields.get('message')) or self.reason
+        if not message and self.status == 402:
+            message = public(error if isinstance(error, str) else body.decode('utf-8', errors='replace'))
+        message = message or response.reason_phrase
+        if self.reason and self.reason != message:
+            message = f'{self.reason} · {message}'
+        super().__init__(f'Dostawca odrzucił żądanie · HTTP {self.status} · {message}', elapsed)
+
+
+class OutputLimitReached(AiSyncError):
+    pass
+
+
+class SubtitleInputError(AiSyncError):
+    pass
 
 
 class AiSyncNeedsReview(AiSyncError):
@@ -118,7 +173,7 @@ class ApiSettingsStore:
     @staticmethod
     def _stored(db):
         row = db.execute('SELECT data FROM ai_api_settings WHERE id=1').fetchone()
-        return ApiSettings.model_validate_json(row[0]) if row else ApiSettings()
+        return ApiSettings.model_validate_json(row[0]) if row else ApiSettings(max_output_tokens=16384)
 
     @staticmethod
     def _json(settings):
@@ -259,9 +314,10 @@ async def chat_request(settings: ApiSettings, instruction: str, data: dict,
             emit("INFO", f"Odebrano HTTP {response.status_code} · czas żądania: {elapsed:g} s")
             if response.status_code != 200:
                 emit("RESPONSE", body.decode("utf-8", errors="replace"))
-                raise AiSyncError(f"API zwróciło HTTP {response.status_code}; sprawdź adres, model i klucz")
+                record_metrics(elapsed, None)
+                raise ProviderRefusal(response, body, elapsed, settings.api_key.get_secret_value() if settings.api_key else "")
         except (TimeoutError, httpx.TimeoutException) as exc:
-            raise AiSyncError(f"Przekroczono timeout API ({settings.timeout_seconds} s)") from exc
+            raise AiSyncError(f"Przekroczono timeout API ({settings.timeout_seconds} s)", round(perf_counter() - started, 3)) from exc
         except httpx.HTTPError as exc:
             raise AiSyncError("Nie udało się połączyć z API; sprawdź adres i dostęp sieciowy") from exc
     usage = None
@@ -282,6 +338,8 @@ async def chat_request(settings: ApiSettings, instruction: str, data: dict,
     if not isinstance(choices, list) or not choices:
         raise invalid_response("Odpowiedź API nie zawiera choices[0]")
     choice = choices[0]
+    if isinstance(choice, dict) and choice.get("finish_reason") == "length":
+        raise OutputLimitReached("Odpowiedź osiągnęła limit tokenów", elapsed, usage)
     if not isinstance(choice, dict) or not isinstance(choice.get("message"), dict):
         raise invalid_response("Odpowiedź API nie zawiera choices[0].message")
     if choice.get("finish_reason") not in (None, "stop"):
@@ -331,26 +389,103 @@ In the segments response, return every Polish ID exactly once, with integer mill
 In that response, do not omit, merge, split or invent Polish segments. Use the original order of Polish cues.'''
 
 
+def cue_error(path, index, start, end, reason):
+    return SubtitleInputError(f'{path.name} · segment {index} · {start} → {end} · {reason}')
+
+
+def checked_cue(path, index, language, start, end, times, raw):
+    if end <= start:
+        raise cue_error(path, index, *times, 'zerowy czas trwania' if end == start else 'koniec przed początkiem')
+    if not raw.strip() or TIMING.search(raw):
+        raise cue_error(path, index, *times, 'brak tekstu' if not raw.strip() else 'dwa przedziały w jednym segmencie')
+    return Cue(f"{language}:{index}", index, start, end, end - start, raw, "", language)
+
+
+def ass_time(value):
+    match = re.fullmatch(r'(\d+):([0-5]\d):([0-5]\d)\.(\d{2})', value)
+    if not match:
+        raise ValueError
+    hours, minutes, seconds, cs = map(int, match.groups())
+    return ((hours * 60 + minutes) * 60 + seconds) * 1000 + cs * 10
+
+
+def read_ass(path, language, text):
+    events, fields, cues, number = False, [], [], 0
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith('['):
+            events = line.casefold() == '[events]'
+            fields = []
+            continue
+        key, _, content = line.partition(':')
+        if not events:
+            continue
+        if key.casefold() == 'format':
+            fields = [name.strip().lower() for name in content.split(',')]
+        if key.casefold() != 'dialogue':
+            continue
+        number += 1
+        if not {'start', 'end', 'text'}.issubset(fields):
+            raise cue_error(path, number, '?', '?', 'brak pól czasu lub tekstu w Format')
+        # Text can contain commas. Split the fixed fields on either side first.
+        offset = fields.index('text')
+        values = content.split(',', offset)
+        values = values[:-1] + values[-1].rsplit(',', len(fields) - offset - 1)
+        if len(values) != len(fields):
+            raise cue_error(path, number, '?', '?', 'niepełny rekord Dialogue')
+        event = dict(zip(fields, values))
+        times = event['start'].strip(), event['end'].strip()
+        source = event['text']
+        pieces, drawing, vector = [], False, False
+        for part in re.split(r'(\{[^}]*\})', source):
+            if part.startswith('{'):
+                for mode in re.findall(r'\\p(\d+)', part):
+                    drawing = int(mode) > 0
+                    vector |= drawing
+            elif not drawing:
+                pieces.append(part)
+        raw = ''.join(pieces).replace(r'\N', '\n').replace(r'\n', '\n').replace(r'\h', ' ').strip()
+        if vector and not raw:
+            continue
+        animated = re.search(r'\\(?:(?:move|pos|t|fad|fade|clip|org)\(|(?:kf?|ko)\d)', source, re.I)
+        if len(raw) == 1 and raw.isalpha() and (animated or event.get('effect', '').strip()):
+            continue
+        try:
+            start, end = map(ass_time, times)
+        except ValueError:
+            raise cue_error(path, number, *times, 'niepoprawny czas ASS') from None
+        cues.append(checked_cue(path, number, language, start, end, times, raw))
+    return cues
+
+
 def read_cues(path: Path, language: str) -> list[Cue]:
-    text = decode_subtitle(path).replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    try:
+        text = path.read_text(encoding='utf-8-sig')
+    except UnicodeDecodeError:
+        text = decode_subtitle(path)
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    if path.suffix.lower() == '.ass':
+        cues = read_ass(path, language, text)
+        if not cues:
+            raise SubtitleInputError(f'{path.name} · brak czytelnych segmentów ASS')
+        return cues
     blocks = re.split(r"\n[ \t]*\n", text) if text else []
     cues = []
     for index, block in enumerate(blocks, 1):
         match = TIMING.search(block)
+        times = re.split(r"\s*-->\s*", match[0].strip(), maxsplit=1) if match else ("?", "?")
         if not match or any(int(match[i]) >= 60 for i in (2, 3, 6, 7)):
-            raise AiSyncError(f"Nieprawidłowy segment wejściowy {language}:{index}; popraw SRT")
+            raise cue_error(path, index, *times, "niepoprawny czas SRT")
         prefix = block[:match.start()].strip()
         if prefix and not prefix.isdigit():
-            raise AiSyncError(f"Nieprawidłowy numer segmentu {language}:{index}")
+            raise cue_error(path, index, *times, "niepoprawny numer SRT")
         values = tuple(map(int, match.groups()))
         start = ((values[0] * 60 + values[1]) * 60 + values[2]) * 1000 + values[3]
         end = ((values[4] * 60 + values[5]) * 60 + values[6]) * 1000 + values[7]
         raw = block[match.end():].lstrip("\n")
-        if end <= start or not raw.strip() or TIMING.search(raw):
-            raise AiSyncError(f"Nieprawidłowy tekst lub przedział segmentu {language}:{index}")
-        cues.append(Cue(f"{language}:{index}", index, start, end, end - start, raw, "", language))
+        cues.append(checked_cue(path, index, language, start, end, times, raw))
     if not cues:
-        raise AiSyncError(f"Brak segmentów {language} w wejściowym SRT")
+        raise SubtitleInputError(f"{path.name} · brak segmentów {language} w wejściowym SRT")
     return cues
 
 
