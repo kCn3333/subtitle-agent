@@ -14,12 +14,28 @@ function setSettingsBusy(busy){
   document.querySelector('#clear-key').disabled=busy||!apiKeySet;
   document.querySelector('#delete-model').disabled=busy||!selectedModelId;
 }
+function displayOutputLimit(value){
+  const select=document.querySelector('#max-output-tokens');
+  const limits=[1024,2048,4096,8192,16384,32768,65536,131072];
+  if(value!=null&&!limits.includes(value)){
+    limits.push(value);
+    limits.sort((a,b)=>a-b);
+  }
+  select.replaceChildren();
+  for(const limit of [null,...limits]){
+    const option=document.createElement('option');
+    option.value=limit===null?'':String(limit);
+    option.textContent=limit===null?'domyślne API':limit.toLocaleString('pl-PL');
+    select.append(option);
+  }
+  select.value=value==null?'':String(value);
+}
 function displaySettings(settings){
   document.querySelector('#api-url').value=settings.api_url;
   document.querySelector('#model').value=settings.model;
   document.querySelector('#timeout').value=settings.timeout_seconds;
   document.querySelector('#reasoning-effort').value=settings.reasoning_effort??'';
-  document.querySelector('#max-output-tokens').value=settings.max_output_tokens??'';
+  displayOutputLimit(settings.max_output_tokens);
   document.querySelector('#response-format').value=settings.response_format??'';
   document.querySelector('#api-key').value='';
   keyScopeUrl=settings.api_url;keyAvailable=Boolean(settings.api_key_set);

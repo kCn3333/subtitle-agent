@@ -60,15 +60,22 @@ test('settings preserve selected reasoning and optional output limit in save pay
     fetch:async(url,options)=>({ok:true,json:async()=>{
       if(url.endsWith('/save')&&options?.method==='POST'){saved=JSON.parse(options.body).settings;return saved}
       if(url.endsWith('/console'))return {entries:[]};
-      return {api_url:'http://test/v1',model:'test',timeout_seconds:600,reasoning_effort:'low',max_output_tokens:131072};
+      return {api_url:'http://test/v1',model:'test',timeout_seconds:600,reasoning_effort:'low',max_output_tokens:24000};
     }})};
   runInNewContext(readFileSync('app/static/settings-request.js','utf8'),context);
   runInNewContext(readFileSync('app/static/settings.js','utf8'),context);
   await new Promise(setImmediate);
   assert.equal(get('#reasoning-effort').value,'low');
-  assert.equal(get('#max-output-tokens').value,131072);
+  const limit=get('#max-output-tokens');
+  assert.match(readFileSync('app/templates/ai.html','utf8'),/<select id="max-output-tokens">/);
+  assert.equal(limit.value,'24000');
+  assert.ok(limit.children.some(option=>option.value==='24000'));
   await context.saveAiSettings(false);
-  assert.equal(saved.reasoning_effort,'low');assert.equal(saved.max_output_tokens,131072);
+  assert.equal(saved.reasoning_effort,'low');assert.equal(saved.max_output_tokens,24000);
+  limit.value='32768';
+  await context.saveAiSettings(false);
+  assert.equal(saved.max_output_tokens,32768);
+  assert.ok(!limit.children.some(option=>option.value==='24000'));
   get('#reasoning-effort').value='';get('#max-output-tokens').value='';
   await context.saveAiSettings(false);
   assert.equal(saved.reasoning_effort,null);assert.equal(saved.max_output_tokens,null);
