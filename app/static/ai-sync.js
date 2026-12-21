@@ -9,17 +9,27 @@ document.querySelector('#ai-cancel-wait').addEventListener('click',async()=>{
   if(aiRetryOperation)await fetch('/api/ai-operations/'+aiRetryOperation+'/cancel-wait',{method:'POST'});
   await refreshAiStatus();
 });
+function eligiblePolish(item){
+  return /\.(srt|ass)$/i.test(item.archiveName)&&item.eligibleByDefault!==false;
+}
 function renderAiCoverageWarning(){
+  const timingWarning=document.querySelector('#ai-timing-warning'),timingMessages=[];
   const warning=document.querySelector('#ai-coverage-warning'),messages=[];
   const inputs=aiDirectory?aiDirectoryInputs.filter(item=>item.available):[{synchronizationHypotheses:aiCoverageReport.synchronizationHypotheses,polish_candidates:aiCoverageReport.polishCandidates}];
   if(aiMode==='sync'&&(aiDirectory||referenceSelect.value===aiPreparedReference))for(const item of inputs){
-    const file=(aiDirectory?aiDirectoryChoices.get(item.job_id):polishSelect.value)||(item.polish_candidates||[]).find(row=>/\.srt$/i.test(row.archiveName))?.archiveName||(item.polish_candidates||[])[0]?.archiveName;
-    const candidate=(item.polish_candidates||[]).find(row=>row.archiveName===file);
+    const candidates=(item.polish_candidates||[]).filter(eligiblePolish);
+    const file=(aiDirectory?aiDirectoryChoices.get(item.job_id):polishSelect.value)||candidates.find(row=>/\.srt$/i.test(row.archiveName))?.archiveName||candidates[0]?.archiveName;
+    const candidate=candidates.find(row=>row.archiveName===file);
+    for(const message of candidate?.compatibilityWarnings||[]){
+      timingMessages.push(aiDirectory?item.name+': '+message:message);
+    }
     const counts=(item.synchronizationHypotheses||[]).find(row=>row.candidate===file||
       (candidate?.originalName&&(row.candidate===candidate.originalName||row.originalName===candidate.originalName)));
     if(!Number.isInteger(counts?.englishSegments)||counts.englishSegments<=0||!Number.isInteger(counts.polishSegments)||counts.polishSegments<0)continue;
     if(counts.polishSegments/counts.englishSegments<0.9)messages.push(`${aiDirectory?`${item.name}: `:''}${counts.polishSegments}/${counts.englishSegments} kwestii`);
   }
+  timingWarning.hidden=timingMessages.length===0;
+  timingWarning.textContent=timingMessages.join(' · ');
   warning.hidden=messages.length===0;
   warning.textContent=messages.length?`⚠ Uwaga: pokrycie napisów PL względem referencji poniżej 90% (${messages.join('; ')}). Upewnij się, że wybrane polskie napisy są kompletne i pasują do materiału.`:'';
 }
@@ -216,7 +226,7 @@ function renderAiSync(job){
   aiJobId=job.jobId;aiPreparedReference=(report.selectedReference||report.selectedEnglish)?sourceId(report.selectedReference||report.selectedEnglish):null;
   polishSelect.replaceChildren();
   for(const item of report.polishCandidates||[]){
-    if(!/\.(srt|ass)$/i.test(item.archiveName)||item.eligibleByDefault===false)continue;
+    if(!eligiblePolish(item))continue;
     if(!polishSelect.options.length)automaticOption(polishSelect);
     const option=document.createElement('option');option.value=item.archiveName;option.textContent=item.originalName||item.archiveName;polishSelect.append(option);
   }

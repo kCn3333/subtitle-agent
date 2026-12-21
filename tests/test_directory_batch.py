@@ -365,7 +365,7 @@ def test_cached_inspection_report_gains_subtitle_summary_without_rescanning(clie
     assert len(probes) == 2
 
 
-def test_directory_retains_diagnostic_and_eligible_polish_materials(client, settings, monkeypatch, tmp_path):
+def test_directory_accepts_polish_overrun_and_preserves_materials(client, settings, monkeypatch, tmp_path):
     directory = season(settings, 2)
     configure(monkeypatch)
     source = next(directory.glob('*E01*.srt'))
@@ -373,7 +373,7 @@ def test_directory_retains_diagnostic_and_eligible_polish_materials(client, sett
     before = {path: path.read_bytes() for path in directory.iterdir()}
     job_id = submit(client, directory)
     body = wait_batch(client, job_id)
-    assert body['status'] == 'WORKPACK_INCOMPLETE'
+    assert body['status'] == 'WORKPACK_READY'
     assert all(item['state'] == 'ready' for item in body['report']['batch']['items'])
     result = client.get(f'/api/tasks/{job_id}/download')
     assert result.status_code == 200
@@ -382,7 +382,7 @@ def test_directory_retains_diagnostic_and_eligible_polish_materials(client, sett
     with zipfile.ZipFile(path) as archive:
         manifest = json.loads(archive.read('manifest.json'))
         entries = [item['manifest']['polish_candidates'][0] for item in manifest['items']]
-        assert [entry['exportPurpose'] for entry in entries] == ['MANUAL_REVIEW', 'SYNCHRONIZATION']
+        assert [entry['exportPurpose'] for entry in entries] == ['SYNCHRONIZATION', 'SYNCHRONIZATION']
         assert archive.read(entries[0]['archiveName']) == source.read_bytes()
         for item in manifest['items']:
             child = item['manifest']

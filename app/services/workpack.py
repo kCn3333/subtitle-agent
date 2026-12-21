@@ -119,7 +119,7 @@ def inspection_report(media: dict, english_ranking: list[dict], polish_ranking: 
             "reasonCode": item.get("reasonCode"), "segments": analysis.get("segment_count"),
             "firstTimestamp": analysis.get("first_time"), "lastTimestamp": analysis.get("last_time"),
             "movieCoverage": ((analysis.get("last_time") or 0) / duration if duration else None),
-            "endOverrunSeconds": max(0, (analysis.get("last_time") or 0) - duration) if duration else None,
+            "endOverrunSeconds": item.get("endOverrunSeconds"),
             "structuralErrors": {
                 "malformedSegments": analysis.get("malformed_segments", 0),
                 "reversedIntervals": analysis.get("reversed_intervals", 0),
@@ -166,6 +166,10 @@ async def graphic_timeline(media_path: Path, stream_index: int, timeout: float) 
     return {"event_count": len(events), "events": events}
 
 
+def eligible_for_ai(item: dict) -> bool:
+    return item.get("eligibleByDefault", True) and item.get("archiveName", "").lower().endswith((".srt", ".ass"))
+
+
 def copy_polish_candidates(ranking: list[dict], target: Path, maximum: int,
                            include_review: bool = False, maximum_bytes: int = 104857600) -> tuple[list[dict], list[dict]]:
     target.mkdir(parents=True, exist_ok=True)
@@ -199,7 +203,7 @@ def copy_polish_candidates(ranking: list[dict], target: Path, maximum: int,
         shutil.copyfile(source, destination)
         included.append({**item, "archiveName": archive_name, "originalName": source.name,
                          "sizeBytes": destination.stat().st_size, "sha256": sha256_file(destination),
-                         "generatedResult": bool(item.get("aiSync")),
+                         "generatedResult": item.get("generatedResult", bool(item.get("aiSync"))),
                          "exportPurpose": "SYNCHRONIZATION" if item.get("eligibleByDefault", True) else "MANUAL_REVIEW",
                          "contentCompatibility": item.get("contentCompatibility", "UNDETERMINED"),
                          "completeness": item.get("completeness", "UNVERIFIED")})
@@ -338,7 +342,7 @@ def write_json(path: Path, value: object) -> None:
 def request_text(task: WorkpackTaskType, manifest: dict) -> str:
     polish = "\n".join(f"- {item['archiveName']} ({item['originalName']})"
                        + (" — tylko ręczna weryfikacja; automatyczne użycie zablokowane: "
-                          + str(item.get("reasonCode") or "niejednoznaczna kwalifikacja")
+                          + ("wynik AI" if item.get("generatedResult") else "niejednoznaczna tożsamość")
                           if item.get("eligibleByDefault") is False else "") for item in manifest["polish_candidates"]) or "- brak"
     warnings = "\n".join(f"- {item}" for item in manifest["warnings"]) or "- brak"
     if task in {WorkpackTaskType.INSPECT, WorkpackTaskType.INSPECT_SUBTITLES}:

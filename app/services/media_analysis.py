@@ -367,7 +367,8 @@ def rank_polish(media: dict, external: list[dict], embedded: list[dict]) -> list
         if language in {"pol", "pl", "polish"}: score += 60; reasons.append("+60 język polski")
         if item.get("sourceType") == "external" and item.get("format") == "srt": score += 25; reasons.append("+25 zewnętrzny SRT")
         if item.get("sourceType") == "external": score += 10; reasons.append("+10 nazwa zgodna z medium")
-        if item.get("aiSync"): score -= 100; reasons.append("-100 wynik AI-Sync")
+        generated = bool(item.get("aiSync")) or "ai-translated" in item.get("name", "").casefold()
+        if generated: score -= 100; reasons.append("-100 wynik AI")
         for token, points in (("commentary", -50), ("sdh", -15), ("forced", -35)):
             if token in text or item.get(token): score += points; reasons.append(f"{points} {token}")
         analysis = item.get("analysis") or {}
@@ -377,25 +378,27 @@ def rank_polish(media: dict, external: list[dict], embedded: list[dict]) -> list
         compatibility_warnings: list[str] = []
         timing_compatibility = "UNKNOWN"
         reason_code = None
+        overrun = None
         last_time = analysis.get("last_time")
         if duration and last_time is not None:
             timing_compatibility = "COMPATIBLE"
-            overrun = last_time - duration
+            overrun = max(0, round(last_time - duration, 3))
             if overrun > 5:
+                seconds = f"{overrun:.3f}".replace(".", ",")
                 compatibility_warnings.append(
-                    f"Napisy kończą się {overrun:.3f} s po zakończeniu materiału"
+                    f"Napisy kończą się {seconds} s po filmie. "
+                    "Synchronizacja może wymagać korekty tempa lub przesunięcia"
                 )
             if overrun > max(60.0, duration * 0.03):
                 timing_compatibility = "UNKNOWN"
                 reason_code = "RAW_TIMING_OVERRUN"
-                score -= 80
-                reasons.append("-80 surowy zakres czasu wymaga weryfikacji offsetu lub tempa")
-        identity_automatic = item.get("identityMatch", {}).get("automatic", True)
+        identity = item.get("identityMatch") or {}
+        identity_automatic = identity.get("automatic", True) and identity.get("status", "MATCH") == "MATCH"
         if item.get("sourceType") == "external" and identity_automatic is False:
             score -= 80; reasons.append("-80 niejednoznaczna tożsamość medium")
-        eligible = not item.get("aiSync", False) and identity_automatic and reason_code is None and timing_compatibility != "INCOMPATIBLE"
-        ranked.append({**item, "score": score, "reasons": reasons,
-                       "timingCompatibility": timing_compatibility,
+        eligible = not generated and identity_automatic and timing_compatibility != "INCOMPATIBLE"
+        ranked.append({**item, "score": score, "reasons": reasons, "generatedResult": generated,
+                       "timingCompatibility": timing_compatibility, "endOverrunSeconds": overrun,
                        "compatibilityWarnings": compatibility_warnings,
                        "reasonCode": reason_code, "eligibleByDefault": eligible,
                        "contentCompatibility": "UNDETERMINED", "completeness": "UNVERIFIED"})

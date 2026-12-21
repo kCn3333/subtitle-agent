@@ -141,3 +141,21 @@ def test_pgs_preference_does_not_override_partial_or_accessibility_penalties(fla
         {"streamIndex": 13, "language": "eng", "codec": "subrip", "type": "text"},
     ], [])
     assert ranked[0]["streamIndex"] == 13
+
+
+@pytest.mark.parametrize("duration,last,warning", [
+    (100, 160, False), (100, 160.001, True),
+    (3000, 3090, False), (3000, 3090.001, True), (100, 7200, True),
+])
+def test_overrun_is_diagnostic_only(duration, last, warning):
+    item = {"name": "Show.S18E01.pl.srt", "format": "srt", "languageHint": "pl",
+            "identityMatch": {"status": "MATCH", "automatic": True},
+            "analysis": {"last_time": last, "segment_count": 1}}
+    candidate = rank_polish({"durationSeconds": duration}, [item], [])[0]
+    assert candidate["reasonCode"] == ("RAW_TIMING_OVERRUN" if warning else None)
+    assert candidate["timingCompatibility"] == ("UNKNOWN" if warning else "COMPATIBLE")
+    assert candidate["score"] == 70
+    assert candidate["eligibleByDefault"] is True
+    for blocked in ({"identityMatch": {"status": "NO_MATCH"}}, {"identityMatch": {"automatic": False}},
+                    {"aiSync": True}, {"name": "Show.S18E01.AI-Translated-v001.pl.srt"}):
+        assert not rank_polish({"durationSeconds": duration}, [{**item, **blocked}], [])[0]["eligibleByDefault"]

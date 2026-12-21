@@ -15,7 +15,7 @@ from app.services.artifact_retention import validated_job_directory
 from app.services.operation_queue import JobBusy
 from app.services.directory_ai import (DirectoryRequest, describe_inputs, process_directory,
                                         directory_result, result_path, settings_digest)
-from app.services.workpack import safe_filename
+from app.services.workpack import eligible_for_ai, safe_filename
 
 router = APIRouter(tags=["ai-sync"])
 
@@ -301,9 +301,7 @@ async def process(job_id, payload, request, pipeline):
 
 
 def eligible_polish(data):
-    return [entry for entry in data.get('polish_candidates', [])
-                      if entry.get('eligibleByDefault', True)
-                      and Path(entry.get('archiveName', '')).suffix.lower() in {'.srt', '.ass'}]
+    return [entry for entry in data.get('polish_candidates', []) if eligible_for_ai(entry)]
 
 
 def validate_inputs(job_id, payload, request, pipeline, batch_parent=None):

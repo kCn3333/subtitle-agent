@@ -31,7 +31,7 @@ from app.services.workpack_pipeline import PipelineRequirements, WorkpackPipelin
 from app.services.process_runner import ProcessExecutionError, ProcessTimeoutError
 from app.services.ocr_client import OcrWorkerError, recognize_reference
 from app.services.ocr_quality import InvalidOcrSrt, normalize_ocr_text, quality_report
-from app.services.workpack import (SCHEMA_VERSION, build_zip, copy_polish_candidates, diagnostic_hypotheses,
+from app.services.workpack import (SCHEMA_VERSION, build_zip, copy_polish_candidates, diagnostic_hypotheses, eligible_for_ai,
                                    extract_embedded, graphic_timeline, inspection_report, media_summary,
                                    parse_vobsub_idx, request_text, safe_filename, sha256_file, subtitle_streams,
                                    timeline, vobsub_timestamps, write_json)
@@ -502,12 +502,19 @@ class JobManager:
         await self._emit(
             job_id, "DEBUG", JobStatus.COLLECTING_POLISH_CANDIDATES,
             f"Kandydaci PL: ocenione={len(polish_ranking)}, dołączone={len(polish)}, "
+            f"kwalifikujące się do AI={sum(eligible_for_ai(item) for item in polish)}, "
             f"niezgodne={sum(item.get('timingCompatibility') == 'INCOMPATIBLE' for item in polish_ranking)}, "
             f"pominięte_limitem={len(omitted_polish)}",
             62,
         )
         media_duration = media.get("durationSeconds") or 0
         for candidate in polish_ranking:
+            if task_type == WorkpackTaskType.PREPARE_SYNC:
+                for warning in candidate["compatibilityWarnings"]:
+                    message = f"{candidate.get('name')}: {warning}"
+                    warnings.append(message)
+                    await self._emit(job_id, "WARNING", JobStatus.COLLECTING_POLISH_CANDIDATES, message, 62)
+                continue
             analysis_data = candidate.get("analysis") or {}
             overrun = (analysis_data.get("last_time") or 0) - media_duration
             if candidate.get("sourceType") == "external" and overrun > 5:
@@ -627,6 +634,7 @@ class JobManager:
                    "polish": [{"name": item.get("name"), "score": item.get("score"), "reasons": item.get("reasons"),
                                "identityMatch": item.get("identityMatch"),
                                "timingCompatibility": item.get("timingCompatibility"),
+                               "endOverrunSeconds": item.get("endOverrunSeconds"),
                                "eligibleByDefault": item.get("eligibleByDefault"),
                                "compatibilityWarnings": item.get("compatibilityWarnings"),
                                "reasonCode": item.get("reasonCode")} for item in polish_ranking]})
@@ -708,7 +716,7 @@ class JobManager:
                     "task_type": task_type.value,
                     "media": media_summary(media), "reference": reference_entry,
                     "reference_alternatives": ranking_safe[1:1 + len(alternatives)],
-                    "polish_candidates": [{key: item.get(key) for key in ("archiveName", "originalName", "languageHint", "encoding", "sizeBytes", "cueCount", "firstMs", "lastMs", "coverage", "parserWarnings", "score", "sha256", "generatedResult", "identityMatch", "timingCompatibility", "eligibleByDefault", "compatibilityWarnings", "reasonCode", "exportPurpose", "contentCompatibility", "completeness")} for item in polish],
+                    "polish_candidates": [{key: item.get(key) for key in ("archiveName", "originalName", "languageHint", "encoding", "sizeBytes", "cueCount", "firstMs", "lastMs", "coverage", "parserWarnings", "score", "sha256", "generatedResult", "identityMatch", "timingCompatibility", "endOverrunSeconds", "eligibleByDefault", "compatibilityWarnings", "reasonCode", "exportPurpose", "contentCompatibility", "completeness")} for item in polish],
                     "omitted_polish_candidates": [{"originalName": item.get("name"), "reason": item.get("omissionReason")} for item in omitted_polish],
                     "timing_analysis": {"hypothesisCount": len(hypotheses)},
                     "expected_output": {"filename": expected, "encoding": "UTF-8", "format": "SRT",
@@ -856,7 +864,7 @@ class JobManager:
                 english_ranking = rank_english(embedded, [])
                 polish_ranking = rank_polish(media, external, embedded)
                 selected_english = english_ranking[0] if english_ranking and english_ranking[0]["score"] > 0 else None
-                selected_polish = next((item for item in polish_ranking if item["eligibleByDefault"] and item["score"] > 0), None)
+                selected_polish = next((item for item in polish_ranking if item["eligibleByDefault"]), None)
                 await self._emit(job_id, "INFO", JobStatus.ANALYZING_CANDIDATES,
                                  f"Wybrane źródło angielskie: {candidate_label(selected_english)}", 75)
                 await self._emit(job_id, "SUCCESS" if selected_polish else "WARNING", JobStatus.ANALYZING_CANDIDATES,

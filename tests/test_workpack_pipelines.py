@@ -12,10 +12,10 @@ from app.services.process_runner import ProcessExecutionError
 from tests.helpers import wait_workpack, embedded_reference
 
 
-def _configure_probe(monkeypatch, subtitle_type: str = "text") -> None:
+def _configure_probe(monkeypatch, subtitle_type: str = "text", duration=100.0) -> None:
     async def probe(path, timeout):
         return {"path": str(path), "name": path.name, "sizeBytes": path.stat().st_size,
-                "container": "matroska", "durationSeconds": 100.0, "width": 1920, "height": 1080,
+                "container": "matroska", "durationSeconds": duration, "width": 1920, "height": 1080,
                 "avgFrameRate": "24000/1001", "rFrameRate": "24000/1001", "videoCodec": "h264",
                 "audioTracks": [], "embeddedSubtitles": [embedded_reference(subtitle_type)]}
 
@@ -138,18 +138,16 @@ def test_raw_overrun_is_reviewable_and_does_not_establish_different_production(c
     assert suspect["timingCompatibility"] == "UNKNOWN"
     assert suspect["reasonCode"] == "RAW_TIMING_OVERRUN"
     assert suspect["contentCompatibility"] == "UNDETERMINED"
-    assert suspect["eligibleByDefault"] is False
-    assert body["report"]["incompleteReasons"] == [
-        "Polskie materiały dołączono do ręcznej weryfikacji; automatyczne użycie zablokowane."
-    ]
+    assert suspect["eligibleByDefault"] is True
+    assert body["report"]["incompleteReasons"] == []
     assert body["report"]["synchronizationHypotheses"] == []
     with zipfile.ZipFile(body["report"]["workpack"]["path"]) as archive:
         manifest = json.loads(archive.read("manifest.json"))
         assert manifest["reference"]["cueCount"] == 760
         assert manifest["reference"]["firstMs"] == 46_463
         assert manifest["reference"]["lastMs"] == 3_057_388
-        assert manifest["polish_candidates"][0]["exportPurpose"] == "MANUAL_REVIEW"
-        assert manifest["polish_candidates"][0]["eligibleByDefault"] is False
+        assert manifest["polish_candidates"][0]["exportPurpose"] == "SYNCHRONIZATION"
+        assert manifest["polish_candidates"][0]["eligibleByDefault"] is True
         assert manifest["expected_output"]["preserve_timing"] is False
         assert manifest["expected_output"]["preserve_text"] is True
         assert "AI-Synced" in manifest["expected_output"]["filename"]
@@ -851,7 +849,7 @@ def test_ass_artifact_inventory_matches_zip_and_forced_reference_is_retained(cli
             assert 'wymagają weryfikacji' in comparison['notice']
 
 
-def test_sync_exports_review_candidate_unchanged_with_no_content_model(client, settings, monkeypatch, tmp_path):
+def test_sync_exports_overrun_candidate_unchanged_with_no_content_model(client, settings, monkeypatch, tmp_path):
     from app.services.workpack import validate_zip
     _configure_probe(monkeypatch); _configure_extraction(monkeypatch)
     media = settings.media_roots[0] / 'Example.Show.S04E01.mkv'
@@ -863,13 +861,13 @@ def test_sync_exports_review_candidate_unchanged_with_no_content_model(client, s
     before = {path: path.read_bytes() for path in media.parent.iterdir()}
     created = client.post('/api/tasks', json={'mediaPath': str(media), 'mode': 'PREPARE_SYNC'})
     body = wait_workpack(client, created.json()['jobId'])
-    assert body['status'] == 'WORKPACK_INCOMPLETE', body
+    assert body['status'] == 'WORKPACK_READY', body
     report = body['report']
     assert report['synchronizationHypotheses'][0]['readySynchronization'] is False
     assert report['synchronizationHypotheses'][0]['proposedCorrectedRange'] is None
     candidate = report['polishCandidates'][0]
-    assert candidate['eligibleByDefault'] is False
-    assert candidate['exportPurpose'] == 'MANUAL_REVIEW'
+    assert candidate['eligibleByDefault'] is True
+    assert candidate['exportPurpose'] == 'SYNCHRONIZATION'
     assert candidate['contentCompatibility'] == 'UNDETERMINED'
     assert candidate['timingCompatibility'] == 'UNKNOWN'
     assert candidate['reasonCode'] == 'RAW_TIMING_OVERRUN'
@@ -887,7 +885,7 @@ def test_sync_exports_review_candidate_unchanged_with_no_content_model(client, s
         assert archive.read(entry['archiveName']) == raw
         assert entry['sha256'] == hashlib.sha256(raw).hexdigest()
         request = archive.read('REQUEST.md').decode()
-        assert entry['archiveName'] in request and 'automatyczne użycie zablokowane' in request
+        assert entry['archiveName'] in request and 'automatyczne użycie zablokowane' not in request
         assert str(settings.media_roots[0]) not in archive.read('manifest.json').decode()
     assert before == {path: path.read_bytes() for path in media.parent.iterdir()}
 
@@ -895,13 +893,99 @@ def test_sync_exports_review_candidate_unchanged_with_no_content_model(client, s
 def test_diagnostic_candidate_cannot_be_submitted_to_ai_in_mixed_ready_pack(client, media_file, monkeypatch):
     _configure_probe(monkeypatch); _configure_extraction(monkeypatch)
     media_file.with_suffix('.pl.srt').write_text('1\n00:00:01,000 --> 00:00:02,000\nDobry tekst.\n')
-    media_file.with_suffix('.pl.review.srt').write_text('1\n00:04:21,000 --> 00:04:24,000\nDo przeglądu.\n')
+    media_file.with_suffix('.AI-Synced-v001.pl.srt').write_text('1\n00:04:21,000 --> 00:04:24,000\nDo przeglądu.\n')
     created = client.post('/api/tasks', json={'mediaPath': str(media_file), 'mode': 'PREPARE_SYNC'})
     body = wait_workpack(client, created.json()['jobId'])
     assert body['status'] == 'WORKPACK_READY'
+    messages = [event.message for event in client.app.state.jobs.events(body["jobId"])]
+    assert any("dołączone=2, kwalifikujące się do AI=1" in message for message in messages)
     candidate = next(item for item in body['report']['polishCandidates'] if not item['eligibleByDefault'])
+    assert candidate["generatedResult"] and candidate["exportPurpose"] == "MANUAL_REVIEW"
     result = client.post(f"/api/tasks/{body['jobId']}/ai-sync", json={
         'reference_source_id': 'embedded:2', 'polish_file': candidate['archiveName']})
     assert result.status_code == 422
     assert 'Wybierz przygotowany polski plik SRT' in result.json()['detail']['message']
     assert not (Path(body['report']['workpack']['path']).parent / 'ai-sync.pl.srt').exists()
+
+
+@pytest.mark.parametrize("directory,manual,count", [
+    (False, False, 1), (False, False, 3), (False, True, 3), (True, False, 3), (True, True, 3),
+])
+def test_s18e01_sync_overrun(client, settings, monkeypatch, directory, manual, count):
+    from tests.helpers import wait_operation
+    from tests.test_directory_batch import submit, wait_batch
+
+    _configure_probe(monkeypatch, duration=3624.618)
+    _configure_extraction(monkeypatch)
+    folder = settings.media_roots[0] / "Season 18"
+    folder.mkdir()
+    media = folder / "Show.S18E01.mkv"
+    media.write_bytes(b"media")
+    raw = b"1\n01:02:13,000 --> 01:02:15,483\nPolski tekst.\n"
+    for index in range(count):
+        media.with_suffix(f".pl.copy{index}.srt").write_bytes(raw)
+    (folder / "Show.S18E02.pl.srt").write_bytes(raw)
+    warning = ("Napisy kończą się 110,865 s po filmie. "
+               "Synchronizacja może wymagać korekty tempa lub przesunięcia")
+    if directory:
+        job_id = submit(client, folder)
+        assert wait_batch(client, job_id)["status"] == "WORKPACK_READY"
+        row, = client.get(f"/api/tasks/{job_id}/ai-inputs").json()["items"]
+        assert row["available"] and len(row["polish_candidates"]) == count
+        assert row["polish_candidates"][0]["compatibilityWarnings"] == [warning]
+        child_id = row["job_id"]
+    else:
+        job_id = client.post("/api/tasks", json={"mediaPath": str(media), "mode": "PREPARE_SYNC"}).json()["jobId"]
+        child_id = job_id
+    body = wait_workpack(client, child_id)
+    assert body["status"] == "WORKPACK_READY"
+    report = body["report"]
+    assert not report["requiresOcr"] and not report["incompleteReasons"]
+    assert report["selectedReference"]["language"] == "eng"
+    messages = [event.message for event in client.app.state.jobs.events(child_id)]
+    assert any(f"dołączone={count}, kwalifikujące się do AI={count}" in m for m in messages)
+    assert any(warning in m for m in messages)
+    with zipfile.ZipFile(report["workpack"]["path"]) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        request = archive.read("REQUEST.md").decode()
+        assert warning in request and "automatyczne użycie zablokowane" not in request
+        entries = manifest["polish_candidates"]
+        assert len(entries) == count
+        for item in entries:
+            assert "S18E01" in item["originalName"] and item["identityMatch"]["status"] == "MATCH"
+            assert item["endOverrunSeconds"] == 110.865
+            assert item["lastMs"] == 3735483 and item["reasonCode"] == "RAW_TIMING_OVERRUN"
+            assert item["timingCompatibility"] == "UNKNOWN" and item["compatibilityWarnings"] == [warning]
+            assert item["eligibleByDefault"] and item["exportPurpose"] == "SYNCHRONIZATION"
+            assert item["contentCompatibility"] == "UNDETERMINED" and item["completeness"] == "UNVERIFIED"
+            assert archive.read(item["archiveName"]) == raw
+
+    async def reply(settings, instruction, data):
+        assert data["duration_ms"] == 3624618 and data["polish"][0]["end_ms"] == 3735483
+        return {"segments": [{"id": "pl:1", "start_ms": 1000, "end_ms": 2000}]}, .1, {}
+
+    monkeypatch.setattr("app.api.ai_sync.chat_request", reply)
+    expected = entries[-1 if manual else 0]["archiveName"]
+    payload = {"reference_source_id": "embedded:2", "polish_file": expected if manual else None}
+    if directory:
+        payload = {"items": [{"job_id": child_id, **payload}]}
+    response = client.post(f"/api/tasks/{job_id}/ai-sync", json=payload)
+    assert response.status_code == 202, response.text
+    done = wait_operation(client, response.json()["operation_id"])
+    assert done["status"] == "completed", done
+    if directory:
+        assert done["items"][0]["used_polish_file"] == expected
+    else:
+        assert done["result"]["inputs"][1]["name"] == expected
+
+
+def test_wrong_episode_alone_still_blocks_sync(client, settings, monkeypatch):
+    _configure_probe(monkeypatch)
+    _configure_extraction(monkeypatch)
+    media = settings.media_roots[0] / "Show.S18E01.mkv"
+    media.write_bytes(b"media")
+    media.with_name("Show.S18E02.pl.srt").write_text("1\n00:03:00,000 --> 00:03:01,000\nTekst.\n")
+    job_id = client.post("/api/tasks", json={"mediaPath": str(media), "mode": "PREPARE_SYNC"}).json()["jobId"]
+    body = wait_workpack(client, job_id)
+    assert body["status"] == "WORKPACK_INCOMPLETE" and not body["report"]["polishCandidates"]
+    assert client.post(f"/api/tasks/{job_id}/ai-sync", json={"reference_source_id": "embedded:2"}).status_code == 422

@@ -487,3 +487,38 @@ test('retry choices respect previous and model-specific limits',async()=>{
   assert.deepEqual(presets({max_output_tokens:24000,model_output_limit:24000}),[]);
   assert.deepEqual(presets({max_output_tokens:null,usage:{completion_tokens:8192},model_output_limit:32000}),[16384,32000]);
 });
+
+test('S18E01 timing warning allows automatic and manual submission only for a ready workpack',async()=>{
+  const warning='Napisy kończą się 110,865 s po filmie. Synchronizacja może wymagać korekty tempa lub przesunięcia';
+  const candidates=[1,2,3].map(i=>({archiveName:'polish/'+i+'.srt',originalName:'S18E01.pl.'+i+'.srt',
+    eligibleByDefault:true,reasonCode:'RAW_TIMING_OVERRUN',timingCompatibility:'UNKNOWN',compatibilityWarnings:[warning]}));
+  const report={pipeline:'PREPARE_SYNC',selectedReference:{streamIndex:4},requiresOcr:false,polishCandidates:candidates};
+  for(const choice of ['', 'polish/3.srt']){
+    const {get,context}=await setup({ok:true,json:async()=>({cue_count:1,elapsed_seconds:1})});
+    context.renderAiSync({jobId:'job',status:'WORKPACK_READY',report});
+    await context.refreshAiStatus('job');
+    const select=get('#ai-polish');
+    assert.deepEqual(Array.from(select.options,item=>item.value),['','polish/1.srt','polish/2.srt','polish/3.srt']);
+    select.value=choice;select.handlers.change();
+    assert.equal(get('#ai-timing-warning').hidden,false);
+    assert.equal(get('#ai-timing-warning').textContent,warning);
+    assert.equal(get('#ai-sync-panel').hidden,false);
+    assert.equal(get('#ai-sync-button-label').textContent,'Przekaż do AI');
+    assert.equal(get('#ai-sync-button').disabled,false);
+    await get('#ai-sync-button').handlers.click();
+    assert.equal(context.sent[0].body.polish_file,choice||null);
+    context.renderAiSync({jobId:'job',status:'WORKPACK_INCOMPLETE',report});
+    assert.equal(get('#ai-sync-panel').hidden,true);
+  }
+});
+
+test('directory timing warning follows the selected candidate',async()=>{
+  const directory=directoryFixture();
+  directory.inputs.items[0].polish_candidates[0].compatibilityWarnings=['Napisy kończą się 110,865 s po filmie.'];
+  const {get}=await setup(undefined,{status:'idle'},directory);
+  assert.match(get('#ai-timing-warning').textContent,/S01E01.mkv: Napisy kończą się 110,865 s/);
+  const select=get('#ai-directory-inputs').querySelectorAll('select')[0];
+  select.value='polish/b.srt';select.handlers.change();
+  assert.equal(get('#ai-timing-warning').hidden,true);
+  assert.equal(get('#ai-sync-button').disabled,false);
+});

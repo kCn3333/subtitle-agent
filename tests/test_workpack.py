@@ -496,7 +496,7 @@ def test_large_offset_diagnostic_reports_corrected_range_without_changing_source
         'path': str(source), 'name': source.name, 'format': 'srt', 'languageHint': 'pl',
         'identityMatch': {'status': 'MATCH', 'automatic': True}, 'analysis': parse_srt(source).to_dict()}], [])
     assert ranking[0]['reasonCode'] == 'RAW_TIMING_OVERRUN'
-    assert ranking[0]['eligibleByDefault'] is False
+    assert ranking[0]['eligibleByDefault'] is True
     assert ranking[0]['contentCompatibility'] == 'UNDETERMINED'
     result = diagnostic_hypotheses(reference, ranking, tmp_path, duration)[0]
     assert result['sufficientAnchors'] is True
