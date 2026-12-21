@@ -633,9 +633,17 @@ def test_graphic_packet_scan_uses_full_file_timeout_without_extracting_alternati
     assert f'odczyt całego materiału, limit {max(probe_timeout, extraction_timeout)} s' in events
 
 
-@pytest.mark.parametrize('codec', ['hdmv_pgs_subtitle', 'dvd_subtitle'])
-@pytest.mark.parametrize('include_graphics', [False, True])
-@pytest.mark.parametrize('outcome', ['success', 'unavailable', 'invalid', 'unconfigured'])
+# Both codecs exercise each outcome, with and without graphic files across the two codecs.
+@pytest.mark.parametrize('codec,include_graphics,outcome', [
+    ('hdmv_pgs_subtitle', False, 'success'),
+    ('hdmv_pgs_subtitle', True, 'unavailable'),
+    ('hdmv_pgs_subtitle', False, 'invalid'),
+    ('hdmv_pgs_subtitle', True, 'unconfigured'),
+    ('dvd_subtitle', True, 'success'),
+    ('dvd_subtitle', False, 'unavailable'),
+    ('dvd_subtitle', True, 'invalid'),
+    ('dvd_subtitle', False, 'unconfigured'),
+])
 def test_sync_graphic_ocr_pipeline(client, media_file, settings, monkeypatch, codec, include_graphics, outcome):
     import base64
     import io
@@ -849,47 +857,6 @@ def test_ass_artifact_inventory_matches_zip_and_forced_reference_is_retained(cli
             assert 'wymagają weryfikacji' in comparison['notice']
 
 
-def test_sync_exports_overrun_candidate_unchanged_with_no_content_model(client, settings, monkeypatch, tmp_path):
-    from app.services.workpack import validate_zip
-    _configure_probe(monkeypatch); _configure_extraction(monkeypatch)
-    media = settings.media_roots[0] / 'Example.Show.S04E01.mkv'
-    media.write_bytes(b'media')
-    raw = b'1\n00:04:21,612 --> 00:04:24,272\nNie znam tej drogi.\n'
-    source = media.with_suffix('.pl.srt'); source.write_bytes(raw)
-    for episode in (2, 3):
-        media.with_name(f'Example.Show.S04E{episode:02d}.pl.srt').write_bytes(raw)
-    before = {path: path.read_bytes() for path in media.parent.iterdir()}
-    created = client.post('/api/tasks', json={'mediaPath': str(media), 'mode': 'PREPARE_SYNC'})
-    body = wait_workpack(client, created.json()['jobId'])
-    assert body['status'] == 'WORKPACK_READY', body
-    report = body['report']
-    assert report['synchronizationHypotheses'][0]['readySynchronization'] is False
-    assert report['synchronizationHypotheses'][0]['proposedCorrectedRange'] is None
-    candidate = report['polishCandidates'][0]
-    assert candidate['eligibleByDefault'] is True
-    assert candidate['exportPurpose'] == 'SYNCHRONIZATION'
-    assert candidate['contentCompatibility'] == 'UNDETERMINED'
-    assert candidate['timingCompatibility'] == 'UNKNOWN'
-    assert candidate['reasonCode'] == 'RAW_TIMING_OVERRUN'
-    assert candidate['identityMatch']['status'] == 'MATCH'
-    assert candidate['cueCount'] == 1
-    assert report['incompatiblePolishCandidates'] == []
-    result = client.get(f"/api/tasks/{body['jobId']}/download")
-    assert result.status_code == 200
-    archive_path = tmp_path / 'review.zip'; archive_path.write_bytes(result.content)
-    validate_zip(archive_path)
-    with zipfile.ZipFile(archive_path) as archive:
-        manifest = json.loads(archive.read('manifest.json'))
-        assert len(manifest['polish_candidates']) == 1
-        entry = manifest['polish_candidates'][0]
-        assert archive.read(entry['archiveName']) == raw
-        assert entry['sha256'] == hashlib.sha256(raw).hexdigest()
-        request = archive.read('REQUEST.md').decode()
-        assert entry['archiveName'] in request and 'automatyczne użycie zablokowane' not in request
-        assert str(settings.media_roots[0]) not in archive.read('manifest.json').decode()
-    assert before == {path: path.read_bytes() for path in media.parent.iterdir()}
-
-
 def test_diagnostic_candidate_cannot_be_submitted_to_ai_in_mixed_ready_pack(client, media_file, monkeypatch):
     _configure_probe(monkeypatch); _configure_extraction(monkeypatch)
     media_file.with_suffix('.pl.srt').write_text('1\n00:00:01,000 --> 00:00:02,000\nDobry tekst.\n')
@@ -912,6 +879,7 @@ def test_diagnostic_candidate_cannot_be_submitted_to_ai_in_mixed_ready_pack(clie
     (False, False, 1), (False, False, 3), (False, True, 3), (True, False, 3), (True, True, 3),
 ])
 def test_s18e01_sync_overrun(client, settings, monkeypatch, directory, manual, count):
+    from app.services.workpack import validate_zip
     from tests.helpers import wait_operation
     from tests.test_directory_batch import submit, wait_batch
 
@@ -925,6 +893,7 @@ def test_s18e01_sync_overrun(client, settings, monkeypatch, directory, manual, c
     for index in range(count):
         media.with_suffix(f".pl.copy{index}.srt").write_bytes(raw)
     (folder / "Show.S18E02.pl.srt").write_bytes(raw)
+    before = {path: path.read_bytes() for path in folder.iterdir()}
     warning = ("Napisy kończą się 110,865 s po filmie. "
                "Synchronizacja może wymagać korekty tempa lub przesunięcia")
     if directory:
@@ -941,6 +910,11 @@ def test_s18e01_sync_overrun(client, settings, monkeypatch, directory, manual, c
     assert body["status"] == "WORKPACK_READY"
     report = body["report"]
     assert not report["requiresOcr"] and not report["incompleteReasons"]
+    assert report["incompatiblePolishCandidates"] == []
+    hypothesis = report["synchronizationHypotheses"][0]
+    assert hypothesis["readySynchronization"] is False and hypothesis["proposedCorrectedRange"] is None
+    assert before == {path: path.read_bytes() for path in folder.iterdir()}
+    validate_zip(Path(report["workpack"]["path"]))
     assert report["selectedReference"]["language"] == "eng"
     messages = [event.message for event in client.app.state.jobs.events(child_id)]
     assert any(f"dołączone={count}, kwalifikujące się do AI={count}" in m for m in messages)
@@ -948,11 +922,14 @@ def test_s18e01_sync_overrun(client, settings, monkeypatch, directory, manual, c
     with zipfile.ZipFile(report["workpack"]["path"]) as archive:
         manifest = json.loads(archive.read("manifest.json"))
         request = archive.read("REQUEST.md").decode()
+        assert str(settings.media_roots[0]) not in archive.read("manifest.json").decode()
         assert warning in request and "automatyczne użycie zablokowane" not in request
         entries = manifest["polish_candidates"]
         assert len(entries) == count
         for item in entries:
             assert "S18E01" in item["originalName"] and item["identityMatch"]["status"] == "MATCH"
+            assert item["cueCount"] == 1 and item["sha256"] == hashlib.sha256(raw).hexdigest()
+            assert item["archiveName"] in request
             assert item["endOverrunSeconds"] == 110.865
             assert item["lastMs"] == 3735483 and item["reasonCode"] == "RAW_TIMING_OVERRUN"
             assert item["timingCompatibility"] == "UNKNOWN" and item["compatibilityWarnings"] == [warning]

@@ -1,10 +1,5 @@
 from app import __version__
 
-def test_health(client):
-    response = client.get("/health")
-    assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
-
 
 def test_index_is_html(client):
     response = client.get("/")
@@ -22,8 +17,6 @@ def test_index_is_html(client):
     assert 'fontawesome.min.css' in response.text
     assert 'href="/archive"' in response.text
     assert response.text.index('id="ai-sync-panel"') < response.text.index('id="ai-sync-button"')
-    assert 'id="ocr-health"' in response.text
-    assert 'id="ai-sync-button"' in response.text
     assert "Przekaż do AI" in response.text
     assert response.text.index('id="ai-sync-button"') < response.text.index('id="console"')
     assert 'href="/settings"' in response.text

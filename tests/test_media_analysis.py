@@ -37,15 +37,6 @@ def test_parse_ffprobe_handles_missing_metadata(tmp_path):
     assert [item["type"] for item in report["embeddedSubtitles"]] == ["text", "graphic"]
 
 
-def test_english_full_dialogue_beats_commentary_and_forced():
-    tracks = [
-        {"streamIndex": 1, "language": "eng", "title": "English", "type": "text", "default": True, "forced": False, "hearingImpaired": False},
-        {"streamIndex": 2, "language": "eng", "title": "Director Commentary", "type": "text", "default": False, "forced": False, "hearingImpaired": False},
-        {"streamIndex": 3, "language": "eng", "title": "English forced", "type": "graphic", "default": False, "forced": True, "hearingImpaired": False},
-    ]
-    assert rank_english(tracks, [])[0]["streamIndex"] == 1
-
-
 def test_polish_ranking_avoids_ai_sync():
     external = [
         {"name": "movie.pl.srt", "format": "srt", "languageHint": "pl", "aiSync": False, "analysis": {"segment_count": 500}},

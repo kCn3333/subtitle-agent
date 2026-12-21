@@ -53,7 +53,8 @@ def test_api_downloads_and_sse_require_login(browser):
 
 
 def test_health_is_minimal_and_login_has_security_headers(browser):
-    assert browser.get('/health').json() == {'status':'ok'}
+    health = browser.get('/health')
+    assert health.status_code == 200 and health.json() == {'status':'ok'}
     page = browser.get('/login')
     assert page.status_code == 200
     assert page.headers['cache-control'] == 'no-store'

@@ -49,7 +49,7 @@ def test_missing_job(client):
     assert client.get("/api/jobs/missing").status_code == 404
 
 
-def test_list_jobs_and_sse_history(client, media_file, settings):
+def test_job_list_sse_history_and_report_after_restart(client, media_file, settings):
     job_id = create(client, media_file).json()["jobId"]
     wait_terminal(client, job_id)
     jobs = client.get("/api/jobs").json()
@@ -57,13 +57,6 @@ def test_list_jobs_and_sse_history(client, media_file, settings):
     text = client.get(f"/api/jobs/{job_id}/events").text
     assert text.count("event: job") == 10
     assert '"stage":"COMPLETED"' in text
-    with sqlite3.connect(settings.data_root / "subtitle-agent.db") as db:
-        assert db.execute("SELECT report_json FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
-
-
-def test_report_survives_manager_restart(client, media_file, settings):
-    job_id = create(client, media_file).json()["jobId"]
-    wait_terminal(client, job_id)
     restarted = JobManager(settings.data_root / "subtitle-agent.db", settings)
     assert restarted.get(job_id)["report"]["media"]["name"] == media_file.name
 

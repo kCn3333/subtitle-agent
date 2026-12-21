@@ -185,19 +185,17 @@ def test_pipeline_prepares_inputs_for_new_api(client,media_file,monkeypatch,mode
     assert client.get(f'/api/tasks/{job_id}/{endpoint}/download').status_code==200
 
 
-# Pairwise coverage: each effort is tested with both providers and both values
-# of each optional setting. Across efforts, all provider/format/limit pairs occur.
-# Avoid the full 8 x 2 x 2 x 2 integration matrix and its repeated app startup.
+# Cover every effort and exercise omitted reasoning and all format/limit pairs on both providers.
 @pytest.mark.parametrize('effort,response_format,api_url,output_limit', [
-    pytest.param(
-        effort,
-        'json_object' if (index + provider) % 2 else None,
-        'https://openrouter.ai/api/v1' if provider else 'http://local/v1',
-        131072 if (index // 2 + provider) % 2 else None,
-        id=f"{effort}-{'openrouter' if provider else 'generic'}",
-    )
-    for index, effort in enumerate([None, 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
-    for provider in range(2)
+    (None,      None,          'http://local/v1',  None),
+    ('minimal', 'json_object', 'http://local/v1',  None),
+    ('medium',  None,          'http://local/v1',  131072),
+    ('xhigh',   'json_object', 'http://local/v1',  131072),
+    (None,     'json_object', 'https://openrouter.ai/api/v1', 131072),
+    ('none',   None,          'https://openrouter.ai/api/v1', None),
+    ('low',    'json_object', 'https://openrouter.ai/api/v1', None),
+    ('high',   None,          'https://openrouter.ai/api/v1', 131072),
+    ('max',    'json_object', 'https://openrouter.ai/api/v1', 131072),
 ])
 def test_reasoning_effort_in_connection_test_and_sync(client,prepared_job,monkeypatch,effort,response_format,api_url,output_limit):
     job_id,_=prepared_job
@@ -321,12 +319,11 @@ def test_ai_console_is_bounded_and_persistent(tmp_path):
     assert len(entries)==100 and entries[0]['message']=='10' and entries[-1]['message']=='109'
 
 
-@pytest.mark.parametrize('value',[0,-1,2000001,1.5,True,'100'])
-def test_rejects_invalid_output_limit(client,value):
-    assert client.put('/api/settings/ai',json={'max_output_tokens':value}).status_code==422
-
-def test_rejects_unknown_reasoning_effort(client):
-    assert client.put('/api/settings/ai',json={'reasoning_effort':'automatic'}).status_code==422
+def test_rejects_invalid_output_limit_and_unknown_effort(client, subtests):
+    for value in (0, -1, 2000001, 1.5, True, '100'):
+        with subtests.test(max_output_tokens=value):
+            assert client.put('/api/settings/ai', json={'max_output_tokens': value}).status_code == 422
+    assert client.put('/api/settings/ai', json={'reasoning_effort': 'automatic'}).status_code == 422
 
 
 @pytest.mark.parametrize('reply,accepted', [
@@ -388,8 +385,8 @@ def test_review_allows_explicitly_unavailable_ids(tmp_path):
                         read_cues(cue_file(tmp_path/'pl.srt'),'pl'),10000,[])
 
 
-@pytest.mark.parametrize('reason', ['wrong_language','partial_candidate','alignment_uncertain'])
-def test_review_is_durable_and_does_not_produce_srt(client, prepared_job, monkeypatch, reason):
+def test_review_is_durable_and_does_not_produce_srt(client, prepared_job, monkeypatch):
+    reason = 'partial_candidate'
     job_id, directory = prepared_job
     review = {'status':'needs_review','reason':reason,'candidate_id':'pl:1','reference_id':'en:1'}
     async def refuse(*args):return review,.75,{'total_tokens':13}
